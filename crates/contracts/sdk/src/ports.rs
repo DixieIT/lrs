@@ -4,7 +4,7 @@
 //! Enforcement lives in the deciding operation: the permission closure is
 //! passed INTO the executor, not applied by a wrapper or a listener.
 
-use crate::{Result, Tool, ToolContext, ToolOutput};
+use crate::{BoxFuture, Result, Tool, ToolContext, ToolOutput};
 use serde_json::Value;
 
 /// The seam implemented by `tool-executor-native` and `tool-executor-ptc`.
@@ -18,13 +18,13 @@ pub trait ToolExecutor: Send + Sync {
 
     /// Run one tool. `permission` is a private capability closure: no public
     /// method with one internal caller.
-    fn execute(
-        &self,
-        tool: &dyn Tool,
+    fn execute<'a>(
+        &'a self,
+        tool: &'a dyn Tool,
         args: Value,
-        ctx: &ToolContext,
-        permission: &PermissionCheck,
-    ) -> Result<ToolOutput>;
+        ctx: &'a ToolContext,
+        permission: &'a PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
 
     /// The tool definitions the model receives, as
     /// `{"name", "description", "parameters"}` objects.
@@ -32,14 +32,14 @@ pub trait ToolExecutor: Send + Sync {
 
     /// Carry out one call the model made, by the name it used. `tools` is the
     /// turn's tool set; every tool that runs goes through `permission`.
-    fn dispatch(
-        &self,
-        call: &str,
+    fn dispatch<'a>(
+        &'a self,
+        call: &'a str,
         args: Value,
-        tools: &[&dyn Tool],
-        ctx: &ToolContext,
-        permission: &PermissionCheck,
-    ) -> Result<ToolOutput>;
+        tools: &'a [&'a dyn Tool],
+        ctx: &'a ToolContext,
+        permission: &'a PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
 }
 
 /// Capability closure handed to a `ToolExecutor`. It is created by the

@@ -9,6 +9,10 @@ protocol = { workspace = true }
 sdk = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
+blocking = { workspace = true }
+
+[dev-dependencies]
+futures-lite = { workspace = true }
 
 [lints]
 workspace = true

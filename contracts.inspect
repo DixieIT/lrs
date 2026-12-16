@@ -223,7 +223,7 @@ pub use ports::{
     Tools,
 };
 pub use error::Error;
-pub use gateway::{Chunk, ModelGateway, ModelInfo, ProviderInfo, Stream};
+pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use mcp::McpProvider;
 pub use plugin::{
     Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, InjectCtx,
@@ -254,6 +254,12 @@ pub use service_keys::{
     CONFIG_STORE, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION, TOOL_PRESENTATION,
 };
 pub type Result<T> = std::result::Result<T, Error>;
+pub type BoxFuture<'a, T> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = T> + Send + 'a>,
+>;
+pub type BoxStream<'a, T> = std::pin::Pin<
+    Box<dyn futures_core::Stream<Item = T> + Send + 'a>,
+>;
 
 // --- capability.rs
 
@@ -261,19 +267,27 @@ pub trait Capability: Send + Sync {
     fn name(&self) -> &str;
     fn instructions(&self) -> &[String] {}
     fn tools(&self) -> Vec<Box<dyn Tool>> {}
-    fn on_session_start(
-        &self,
-        _session_id: &str,
-        _events: &dyn EventSink,
-    ) -> Result<()> {}
-    fn on_before_model(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {}
-    fn on_after_tool(
-        &self,
-        _session_id: &str,
-        _tool: &str,
-        _events: &dyn EventSink,
-    ) -> Result<()> {}
-    fn on_turn_end(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {}
+    fn on_session_start<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _events: &'a dyn EventSink,
+    ) -> BoxFuture<'a, Result<()>> {}
+    fn on_before_model<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _events: &'a dyn EventSink,
+    ) -> BoxFuture<'a, Result<()>> {}
+    fn on_after_tool<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _tool: &'a str,
+        _events: &'a dyn EventSink,
+    ) -> BoxFuture<'a, Result<()>> {}
+    fn on_turn_end<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _events: &'a dyn EventSink,
+    ) -> BoxFuture<'a, Result<()>> {}
     fn widgets(&self) -> Option<&dyn WidgetSink> {}
     fn config(&self) -> Option<&dyn ConfigStore> {}
 }
@@ -288,29 +302,32 @@ pub struct CommandContext {
 }
 pub trait SlashCommandHandler: Send + Sync {
     fn spec(&self) -> CommandSpec;
-    fn execute(&self, ctx: &CommandContext) -> Result<CommandResult>;
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+    ) -> BoxFuture<'a, Result<CommandResult>>;
 }
 
 // --- ports.rs
 
 pub trait ToolExecutor: Send + Sync {
     fn name(&self) -> &str;
-    fn execute(
-        &self,
-        tool: &dyn Tool,
+    fn execute<'a>(
+        &'a self,
+        tool: &'a dyn Tool,
         args: Value,
-        ctx: &ToolContext,
-        permission: &PermissionCheck,
-    ) -> Result<ToolOutput>;
+        ctx: &'a ToolContext,
+        permission: &'a PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
     fn definitions(&self, tools: &[&dyn Tool]) -> Vec<Value>;
-    fn dispatch(
-        &self,
-        call: &str,
+    fn dispatch<'a>(
+        &'a self,
+        call: &'a str,
         args: Value,
-        tools: &[&dyn Tool],
-        ctx: &ToolContext,
-        permission: &PermissionCheck,
-    ) -> Result<ToolOutput>;
+        tools: &'a [&'a dyn Tool],
+        ctx: &'a ToolContext,
+        permission: &'a PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
 }
 pub type PermissionCheck = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
 pub trait ToolPresentation: Send + Sync {
@@ -372,31 +389,33 @@ pub enum Chunk {
     ToolCallChunk { id: ToolCallId, name: Option<String>, arguments_delta: String },
     Usage { input_tokens: u64, output_tokens: u64 },
     Done,
-    Idle,
 }
-pub type Stream = Box<dyn Iterator<Item = Result<Chunk>> + Send>;
+pub type ChunkStream = BoxStream<'static, Result<Chunk>>;
 pub trait ModelGateway: Send + Sync {
     fn id(&self) -> &str;
-    fn providers(&self) -> Result<Vec<ProviderInfo>>;
-    fn models(&self) -> Result<Vec<ModelInfo>>;
-    fn connect(&mut self, provider: &str, key: &str) -> Result<()>;
-    fn connect_shared(&self, provider: &str, key: &str) -> Result<()> {}
+    fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>>;
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>>;
+    fn connect<'a>(
+        &'a self,
+        provider: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<()>>;
     fn default_model(&self) -> Option<String>;
     fn context_limit(&self, _model: &str) -> u64 {}
-    fn stream(
-        &self,
-        model: &str,
-        messages: &[SessionMessage],
-        tools: &[serde_json::Value],
-    ) -> Result<Stream>;
+    fn stream<'a>(
+        &'a self,
+        model: &'a str,
+        messages: &'a [SessionMessage],
+        tools: &'a [serde_json::Value],
+    ) -> BoxFuture<'a, Result<ChunkStream>>;
 }
 
 // --- mcp.rs
 
 pub trait McpProvider: Send + Sync {
     fn id(&self) -> &str;
-    fn connect(&mut self, cwd: &str) -> Result<()>;
-    fn disconnect(&mut self) -> Result<()>;
+    fn connect<'a>(&'a self, cwd: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn disconnect(&self) -> BoxFuture<'_, Result<()>>;
     fn capability(&self) -> Box<dyn Capability>;
 }
 
@@ -527,17 +546,36 @@ pub trait TurnControl: Send + Sync {
 }
 pub trait AgentRunner: Send + Sync {
     fn id(&self) -> &str;
-    fn run(&self, ctx: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()>;
+    fn run<'a>(
+        &'a self,
+        ctx: &'a TurnContext<'a>,
+        sink: &'a dyn EventSink,
+    ) -> BoxFuture<'a, Result<()>>;
 }
 
 // --- session.rs
 
 pub trait SessionStore: Send + Sync {
-    fn create(&self, cwd: &str) -> Result<SessionRow>;
-    fn push(&self, session_id: &str, role: Role, content: String) -> Result<()>;
-    fn append(&self, session_id: &str, message: SessionMessage) -> Result<()>;
-    fn history(&self, session_id: &str) -> Result<Vec<SessionMessage>>;
-    fn list(&self, cwd: Option<&str>) -> Result<Vec<SessionRow>>;
+    fn create<'a>(&'a self, cwd: &'a str) -> BoxFuture<'a, Result<SessionRow>>;
+    fn push<'a>(
+        &'a self,
+        session_id: &'a str,
+        role: Role,
+        content: String,
+    ) -> BoxFuture<'a, Result<()>>;
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        message: SessionMessage,
+    ) -> BoxFuture<'a, Result<()>>;
+    fn history<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SessionMessage>>>;
+    fn list<'a>(
+        &'a self,
+        cwd: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<SessionRow>>>;
 }
 
 // --- sinks.rs
@@ -558,9 +596,13 @@ pub trait ConfigStore: Send + Sync {
     fn set(&self, key: &str, value: &str) -> Result<()>;
 }
 pub trait FsPort: Send + Sync {
-    fn read(&self, _path: &Path) -> Result<String> {}
-    fn write(&self, _path: &Path, _content: &str) -> Result<()> {}
-    fn list(&self, _path: &Path) -> Result<Vec<String>> {}
+    fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<String>>;
+    fn write<'a>(
+        &'a self,
+        path: &'a Path,
+        content: &'a str,
+    ) -> BoxFuture<'a, Result<()>>;
+    fn list<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Vec<String>>>;
 }
 
 // --- skill.rs
@@ -573,8 +615,14 @@ pub struct SkillDescriptor {
 }
 pub trait SkillProvider: Send + Sync {
     fn id(&self) -> &str;
-    fn discover(&self, cwd: &str) -> Result<Vec<SkillDescriptor>>;
-    fn load(&self, descriptor: &SkillDescriptor) -> Result<Box<dyn Capability>>;
+    fn discover<'a>(
+        &'a self,
+        cwd: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SkillDescriptor>>>;
+    fn load<'a>(
+        &'a self,
+        descriptor: &'a SkillDescriptor,
+    ) -> BoxFuture<'a, Result<Box<dyn Capability>>>;
 }
 
 // --- tool.rs
@@ -602,7 +650,11 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
-    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput>;
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
 }
 
 // ===== crate runtime (crates/runtime/src) =====
@@ -611,7 +663,7 @@ pub trait Tool: Send + Sync {
 
 pub use command_bus::CommandBus;
 pub use context::{ContextCommand, CONTEXT_COMMAND};
-pub use job_manager::{EventBus, JobManager, TurnController, TurnPreview};
+pub use job_manager::{JobHandle, JobManager, RunStream, TurnPreview};
 pub use registry::{LoaderCtx, Registry};
 pub use widget_bus::WidgetBus;
 pub struct Runtime {
@@ -661,13 +713,13 @@ impl CommandBus {
     pub fn with_builtin(mut self, handler: Arc<dyn sdk::SlashCommandHandler>) -> Self {}
     pub fn specs(&self) -> Vec<CommandSpec> {}
     pub fn handler(&self, name: &str) -> Option<Arc<dyn sdk::SlashCommandHandler>> {}
-    pub fn dispatch(
+    pub async fn dispatch(
         &self,
         input: &str,
         session_id: &str,
         cwd: &str,
     ) -> Option<Result<CommandResult>> {}
-    pub fn run_command(
+    pub async fn run_command(
         &self,
         name: &str,
         arg: &str,
@@ -688,24 +740,17 @@ pub fn render(p: &TurnPreview) -> String {}
 
 // --- job_manager.rs
 
-#[derive(Clone, Default)]
-pub struct TurnController {}
-impl TurnController {
+impl TurnControl for TurnController {}
+#[derive(Clone)]
+pub struct JobHandle {}
+impl JobHandle {
+    pub fn id(&self) -> &JobId {}
     pub fn cancel(&self) {}
     pub fn steer(&self, text: String) {}
-    pub fn cancellation(&self) -> Arc<AtomicBool> {}
-    pub fn handle(&self) -> Arc<dyn TurnControl + Send + Sync> {}
 }
-impl TurnControl for ControllerView {}
-pub struct Subscription {}
-impl Drop for Subscription {}
-pub struct EventBus {}
-impl EventBus {
-    pub fn subscribe(&self, f: impl Fn(Event) + Send + Sync + 'static) -> Subscription {}
-    pub fn subscriber_count(&self) -> usize {}
-}
-impl EventSink for EventBus {}
-impl EventSink for JobSink {}
+impl EventSink for ChannelSink {}
+pub struct RunStream {}
+impl Stream for RunStream {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnPreview {
     pub model: Option<String>,
@@ -725,22 +770,16 @@ impl JobManager {
     ) -> Self {}
     pub fn select_executor(&self, key: &str) -> Result<()> {}
     pub fn executor(&self) -> Result<(String, Arc<dyn sdk::ToolExecutor>)> {}
-    pub fn preview(&self, session_id: &str, cwd: &str) -> Result<TurnPreview> {}
-    pub fn events(&self) -> Arc<EventBus> {}
-    pub fn job_events(&self, job_id: &str) -> Option<Arc<EventBus>> {}
-    pub fn forget(&self, job_id: &str) {}
-    pub fn control(&self, job_id: &str) -> Option<TurnController> {}
-    pub fn active_jobs(&self) -> usize {}
-    pub fn start_run(
+    pub async fn preview(&self, session_id: &str, cwd: &str) -> Result<TurnPreview> {}
+    pub async fn start_run(
         &self,
         session_id: &str,
         cwd: &str,
         text: &str,
         model: Option<&str>,
         effort: Option<Effort>,
-    ) -> Result<JobId> {}
+    ) -> Result<(JobHandle, RunStream)> {}
 }
-impl EventSink for RecordingSink<'_> {}
 
 // --- registry.rs
 

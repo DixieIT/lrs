@@ -5,7 +5,7 @@
 //! model's task context: it carries model-facing instructions, temporary tools
 //! active only while it is enabled, and lifecycle hooks.
 
-use crate::{ConfigStore, EventSink, Result, Tool, WidgetSink};
+use crate::{BoxFuture, ConfigStore, EventSink, Result, Tool, WidgetSink};
 
 pub trait Capability: Send + Sync {
     /// Stable, model-visible name. No UI, transport or implementation vocabulary.
@@ -22,17 +22,17 @@ pub trait Capability: Send + Sync {
         Vec::new()
     }
 
-    fn on_session_start(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {
-        Ok(())
+    fn on_session_start<'a>(&'a self, _session_id: &'a str, _events: &'a dyn EventSink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    fn on_before_model(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {
-        Ok(())
+    fn on_before_model<'a>(&'a self, _session_id: &'a str, _events: &'a dyn EventSink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    fn on_after_tool(&self, _session_id: &str, _tool: &str, _events: &dyn EventSink) -> Result<()> {
-        Ok(())
+    fn on_after_tool<'a>(&'a self, _session_id: &'a str, _tool: &'a str, _events: &'a dyn EventSink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    fn on_turn_end(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {
-        Ok(())
+    fn on_turn_end<'a>(&'a self, _session_id: &'a str, _events: &'a dyn EventSink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn widgets(&self) -> Option<&dyn WidgetSink> {

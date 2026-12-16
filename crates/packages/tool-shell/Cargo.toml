@@ -6,10 +6,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blocking = { workspace = true }
 protocol = { workspace = true }
 sdk = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+futures-lite = { workspace = true }
 
 [lints]
 workspace = true

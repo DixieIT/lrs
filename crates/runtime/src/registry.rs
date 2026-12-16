@@ -309,8 +309,9 @@ impl Ctx for LoaderCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdk::{Disposer, ToolContext, ToolOutput};
+    use sdk::{BoxFuture, ChunkStream, Disposer, ToolContext, ToolOutput};
     use serde_json::{json, Value};
+    use std::future::ready;
 
     fn manifest(id: &str, registrations: Vec<RegistrationDecl>) -> ResolverManifest {
         ResolverManifest {
@@ -324,23 +325,27 @@ mod tests {
         fn name(&self) -> &str { "t" }
         fn description(&self) -> &str { "" }
         fn parameters_schema(&self) -> Value { json!({}) }
-        fn execute(&self, _a: Value, _c: &ToolContext) -> Result<ToolOutput> { Ok(ToolOutput::ok("")) }
+        fn execute<'a>(&'a self, _a: Value, _c: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(ready(Ok(ToolOutput::ok(""))))
+        }
     }
     struct TestGateway;
     impl ModelGateway for TestGateway {
         fn id(&self) -> &str { "g" }
-        fn providers(&self) -> Result<Vec<sdk::ProviderInfo>> { Ok(vec![]) }
-        fn models(&self) -> Result<Vec<sdk::ModelInfo>> { Ok(vec![]) }
-        fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(ready(Ok(vec![]))) }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(ready(Ok(vec![]))) }
+        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(ready(Ok(()))) }
         fn default_model(&self) -> Option<String> { None }
-        fn stream(&self, _: &str, _: &[protocol::SessionMessage], _: &[Value]) -> Result<sdk::Stream> {
-            Ok(Box::new(std::iter::empty()))
+        fn stream<'a>(&'a self, _: &'a str, _: &'a [protocol::SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+            Box::pin(ready(Ok(Box::pin(futures_lite::stream::empty()) as ChunkStream)))
         }
     }
     struct TestRunner;
     impl AgentRunner for TestRunner {
         fn id(&self) -> &str { "r" }
-        fn run(&self, _: &sdk::TurnContext<'_>, _: &dyn sdk::EventSink) -> Result<()> { Ok(()) }
+        fn run<'a>(&'a self, _: &'a sdk::TurnContext<'a>, _: &'a dyn sdk::EventSink) -> BoxFuture<'a, Result<()>> {
+            Box::pin(ready(Ok(())))
+        }
     }
 
     #[test]

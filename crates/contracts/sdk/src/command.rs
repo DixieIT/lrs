@@ -4,7 +4,7 @@
 //! half is `SlashCommandHandler`, contributed through `ctx.effect()` together
 //! with its spec. A command with no handler is not dispatchable.
 
-use crate::Result;
+use crate::{BoxFuture, Result};
 use protocol::{CommandResult, CommandSpec};
 
 /// Everything a command needs to run. Mirrors the host API: no metadata-only
@@ -19,5 +19,5 @@ pub struct CommandContext {
 
 pub trait SlashCommandHandler: Send + Sync {
     fn spec(&self) -> CommandSpec;
-    fn execute(&self, ctx: &CommandContext) -> Result<CommandResult>;
+    fn execute<'a>(&'a self, ctx: &'a CommandContext) -> BoxFuture<'a, Result<CommandResult>>;
 }

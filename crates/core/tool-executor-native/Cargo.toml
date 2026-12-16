@@ -10,5 +10,8 @@ sdk = { workspace = true }
 serde_json = { workspace = true }
 tool-schema = { workspace = true }
 
+[dev-dependencies]
+futures-lite = { workspace = true }
+
 [lints]
 workspace = true

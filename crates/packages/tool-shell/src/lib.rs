@@ -13,8 +13,8 @@ pub use shell::Shell;
 
 use process::Finished;
 use sdk::{
-    Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm, PluginManifest,
-    RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolOutput,
+    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm,
+    PluginManifest, RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolOutput,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -25,6 +25,7 @@ pub const BASH: &str = "bash";
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
+#[derive(Clone)]
 pub struct Bash {
     shell: Shell,
     description: String,
@@ -70,14 +71,18 @@ impl Tool for Bash {
         })
     }
 
-    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let Some(command) = args.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else {
-            return Ok(ToolOutput::err("missing string argument `command`"));
-        };
-        let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .clamp(1, MAX_TIMEOUT_MS);
-        self.run(command, &ctx.cwd, &|| ctx.is_cancelled(), timeout_ms)
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let Some(command) = args.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else {
+                return Ok(ToolOutput::err("missing string argument `command`"));
+            };
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .clamp(1, MAX_TIMEOUT_MS);
+            // The process runs on the blocking pool, with owned copies of what it needs.
+            let (tool, command, cwd, ctx) = (self.clone(), command.to_owned(), ctx.cwd.clone(), ctx.clone());
+            blocking::unblock(move || tool.run(&command, &cwd, &|| ctx.is_cancelled(), timeout_ms)).await
+        })
     }
 }
 

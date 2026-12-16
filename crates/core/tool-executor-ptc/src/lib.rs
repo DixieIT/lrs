@@ -4,31 +4,34 @@
 //! program. Inside the program every tool of the turn is a synchronous
 //! function `tools.<name>(args)`. The program runs in a fresh QuickJS runtime
 //! with a heap limit, a stack limit and an interrupt handler that stops it on
-//! cancellation or when its wall-clock budget runs out.
+//! cancellation, on a dropped caller or when its wall-clock budget runs out.
 //!
 //! Isolation: the runtime has only the ECMAScript built-ins and `tools`. There
 //! is no network, filesystem, process or console global. Each tool call leaves
-//! the script and is decided on the caller's thread by `execute`, through the
-//! permission closure: the deciding operation is the only path to a tool.
+//! the script and is decided by `execute`, through the permission closure: the
+//! deciding operation is the only path to a tool.
 //!
-//! Threading: QuickJS values cannot outlive the closure that created them, so
-//! host functions cannot borrow the turn's tools. The script therefore runs on
-//! its own thread holding only owned data, and every tool call is a message to
-//! the calling thread, which still holds the borrowed tools and permission.
+//! Threading: QuickJS values cannot outlive the thread that created them, so
+//! the script runs on its own OS thread holding only owned data. Every tool
+//! call is a request to the awaiting caller, which still holds the borrowed
+//! tools and permission; the script thread blocks until that answer arrives.
+//! The executor never spawns a task: the caller's future is the only driver.
 
 mod heap;
 
+use async_channel::Sender;
+use futures_lite::future;
+use futures_timer::Delay;
 use heap::MeteredHeap;
 use rquickjs::{Context, Function, Runtime};
 use sdk::{
-    Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PermissionCheck, PluginForm,
-    PluginManifest, RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolExecutor,
-    ToolOutput,
+    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PermissionCheck,
+    PluginForm, PluginManifest, RegistrationDecl, ResolverManifest, Result, Tool, ToolContext,
+    ToolExecutor, ToolOutput,
 };
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,7 +79,7 @@ impl ToolExecutorPtc {
 
     /// Answer one call a script made. `Err` is fatal for the whole program:
     /// the script is stopped and its result discarded (fail closed).
-    fn host_call(
+    async fn host_call(
         &self,
         name: &str,
         raw_args: &str,
@@ -94,7 +97,7 @@ impl ToolExecutorPtc {
         if Instant::now() >= deadline {
             return Err(self.timeout());
         }
-        let out = self.execute(*tool, args, ctx, permission)?;
+        let out = self.execute(*tool, args, ctx, permission).await?;
         Ok(if out.is_error { Reply::ToolError(out.content) } else { Reply::Output(out.content) })
     }
 
@@ -102,7 +105,7 @@ impl ToolExecutorPtc {
         Error::Timeout { limit_ms: self.limits.timeout.as_millis().try_into().unwrap_or(u64::MAX) }
     }
 
-    fn run(
+    async fn run(
         &self,
         code: &str,
         tools: &[&dyn Tool],
@@ -110,8 +113,7 @@ impl ToolExecutorPtc {
         permission: &PermissionCheck,
     ) -> Result<ToolOutput> {
         let deadline = Instant::now() + self.limits.timeout;
-        let (to_host, from_script) = mpsc::channel::<Request>();
-        let (to_script, from_host) = mpsc::channel::<Reply>();
+        let (to_host, from_script) = async_channel::unbounded::<Request>();
         let job = Script {
             code: code.to_string(),
             tool_names: tools.iter().map(|t| t.name().to_string()).collect(),
@@ -120,35 +122,46 @@ impl ToolExecutorPtc {
             cancelled: ctx.cancellation_token.clone(),
         };
         // Detached on purpose: a script that stops answering must not hold the
-        // turn. The interrupt handler still ends it at the deadline.
+        // turn. The interrupt handler still ends it at the deadline. This is
+        // the only thread the executor starts; it never spawns a task.
         std::thread::Builder::new()
             .name("ptc-script".into())
             .stack_size(self.limits.stack_bytes + THREAD_STACK_HEADROOM)
-            .spawn(move || job.run(to_host, from_host))
+            .spawn(move || job.run(to_host))
             .map_err(|e| Error::Internal(format!("cannot start script thread: {e}")))?;
 
         // The first fatal error wins; once set, every further call is refused.
         let mut fatal: Option<Error> = None;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now()) + UNRESPONSIVE_GRACE;
-            match from_script.recv_timeout(wait) {
-                Ok(Request::Call { name, args }) => {
-                    let reply = match &fatal {
+            let next = future::or(
+                async { Next::Message(from_script.recv().await) },
+                async {
+                    Delay::new(wait).await;
+                    Next::Stalled
+                },
+            )
+            .await;
+            match next {
+                Next::Stalled => return Err(fatal.unwrap_or_else(|| self.timeout())),
+                Next::Message(Err(_)) => {
+                    return Err(fatal.unwrap_or_else(|| Error::Internal("script thread stopped unexpectedly".into())));
+                }
+                Next::Message(Ok(Request::Done(outcome))) => return self.finish(outcome, fatal, ctx, deadline),
+                Next::Message(Ok(Request::Call { name, args, reply })) => {
+                    let answer = match &fatal {
                         Some(_) => Reply::Abort,
-                        None => self.host_call(&name, &args, tools, ctx, permission, deadline)
-                            .unwrap_or_else(|e| {
+                        None => match self.host_call(&name, &args, tools, ctx, permission, deadline).await {
+                            Ok(answer) => answer,
+                            Err(e) => {
                                 fatal = Some(e);
                                 Reply::Abort
-                            }),
+                            }
+                        },
                     };
-                    if to_script.send(reply).is_err() {
+                    if reply.send(answer).await.is_err() {
                         return Err(Error::Internal("script stopped during a tool call".into()));
                     }
-                }
-                Ok(Request::Done(outcome)) => return self.finish(outcome, fatal, ctx, deadline),
-                Err(RecvTimeoutError::Timeout) => return Err(fatal.unwrap_or_else(|| self.timeout())),
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(fatal.unwrap_or_else(|| Error::Internal("script thread stopped unexpectedly".into())));
                 }
             }
         }
@@ -182,23 +195,25 @@ impl ToolExecutorPtc {
 impl ToolExecutor for ToolExecutorPtc {
     fn name(&self) -> &str { sdk::PTC_EXECUTOR }
 
-    fn execute(
-        &self,
-        tool: &dyn Tool,
+    fn execute<'a>(
+        &'a self,
+        tool: &'a dyn Tool,
         args: Value,
-        ctx: &ToolContext,
-        permission: &PermissionCheck,
-    ) -> Result<ToolOutput> {
-        permission(tool.name(), &args)?;
-        // After the decision, before the tool: a malformed call is reported to
-        // the model with the field and the type it expected, and never runs.
-        if let Err(problems) = tool_schema::validate_args(&tool.parameters_schema(), &args) {
-            return Ok(ToolOutput::err(format!("invalid arguments for {}: {problems}", tool.name())));
-        }
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        tool.execute(args, ctx)
+        ctx: &'a ToolContext,
+        permission: &'a PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            permission(tool.name(), &args)?;
+            // After the decision, before the tool: a malformed call is reported to
+            // the model with the field and the type it expected, and never runs.
+            if let Err(problems) = tool_schema::validate_args(&tool.parameters_schema(), &args) {
+                return Ok(ToolOutput::err(format!("invalid arguments for {}: {problems}", tool.name())));
+            }
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            tool.execute(args, ctx).await
+        })
     }
 
     fn definitions(&self, tools: &[&dyn Tool]) -> Vec<Value> {
@@ -218,21 +233,23 @@ impl ToolExecutor for ToolExecutorPtc {
         })]
     }
 
-    fn dispatch(
-        &self,
-        call: &str,
+    fn dispatch<'a>(
+        &'a self,
+        call: &'a str,
         args: Value,
-        tools: &[&dyn Tool],
-        ctx: &ToolContext,
-        permission: &PermissionCheck,
-    ) -> Result<ToolOutput> {
-        if call != RUN_JS {
-            return Ok(ToolOutput::err(format!("unknown tool {call}; call {RUN_JS} with a program")));
-        }
-        match args.get("code").and_then(Value::as_str) {
-            Some(code) => self.run(code, tools, ctx, permission),
-            None => Ok(ToolOutput::err(format!("{RUN_JS} needs a string argument `code`"))),
-        }
+        tools: &'a [&'a dyn Tool],
+        ctx: &'a ToolContext,
+        permission: &'a PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            if call != RUN_JS {
+                return Ok(ToolOutput::err(format!("unknown tool {call}; call {RUN_JS} with a program")));
+            }
+            match args.get("code").and_then(Value::as_str) {
+                Some(code) => self.run(code, tools, ctx, permission).await,
+                None => Ok(ToolOutput::err(format!("{RUN_JS} needs a string argument `code`"))),
+            }
+        })
     }
 }
 
@@ -272,9 +289,11 @@ fn describe(tools: &[&dyn Tool]) -> String {
 // The script thread
 // ---------------------------------------------------------------------------
 
-/// A message from the script to the caller.
+/// A message from the script thread to the awaiting caller.
 enum Request {
-    Call { name: String, args: String },
+    /// A tool call. The caller answers on `reply`; if it drops `reply`
+    /// unanswered (the dispatch future was dropped), the script gets `Abort`.
+    Call { name: String, args: String, reply: Sender<Reply> },
     Done(Outcome),
 }
 
@@ -297,6 +316,13 @@ enum Outcome {
     Interrupted,
 }
 
+/// What the caller's wait for the script ended with.
+enum Next {
+    Message(std::result::Result<Request, async_channel::RecvError>),
+    /// The script stopped answering past the deadline and the grace period.
+    Stalled,
+}
+
 /// Everything the script thread owns. No borrowed data crosses the thread.
 struct Script {
     code: String,
@@ -307,14 +333,15 @@ struct Script {
 }
 
 impl Script {
-    fn run(self, to_host: Sender<Request>, from_host: Receiver<Reply>) {
-        let outcome = self.evaluate(to_host.clone(), from_host);
-        // The caller stopped waiting and already reported a timeout when this
-        // fails: there is nobody left to tell, so the error is deliberately dropped.
-        if let Err(mpsc::SendError(_)) = to_host.send(Request::Done(outcome)) {}
+    fn run(self, to_host: Sender<Request>) {
+        let outcome = self.evaluate(to_host.clone());
+        // The caller has gone (the turn was dropped, or it stopped waiting after
+        // a timeout): there is nobody left to tell, so the outcome is deliberately
+        // dropped.
+        if let Err(async_channel::SendError(_)) = to_host.send_blocking(Request::Done(outcome)) {}
     }
 
-    fn evaluate(&self, to_host: Sender<Request>, from_host: Receiver<Reply>) -> Outcome {
+    fn evaluate(&self, to_host: Sender<Request>) -> Outcome {
         // The metered heap is the only memory authority: it enforces the limit
         // and remembers refusing, so exhaustion is never reported as `null`.
         let (heap, exhausted) = MeteredHeap::new(self.limits.memory_bytes);
@@ -335,8 +362,15 @@ impl Script {
         {
             let (aborted, interrupted) = (aborted.clone(), interrupted.clone());
             let (cancelled, deadline) = (self.cancelled.clone(), self.deadline);
+            // Closed once the caller's future is dropped: nobody will answer.
+            let caller_gone = to_host.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let stop = aborted.get() || cancelled() || Instant::now() >= deadline;
+                // Polled first, unconditionally, so the cancellation probe sees every check.
+                let cancelled_now = cancelled();
+                let stop = cancelled_now
+                    || aborted.get()
+                    || caller_gone.is_closed()
+                    || Instant::now() >= deadline;
                 if stop {
                     interrupted.set(true);
                 }
@@ -350,7 +384,7 @@ impl Script {
         };
         let outcome = context.with(|ctx| {
             let host = Function::new(ctx.clone(), move |name: String, args: String| -> String {
-                host_reply(&to_host, &from_host, &aborted, name, args)
+                host_reply(&to_host, &aborted, name, args)
             });
             let installed = host.and_then(|f| ctx.globals().set("__host_call", f))
                 .and_then(|()| ctx.eval::<(), _>(bootstrap(&self.tool_names)));
@@ -368,20 +402,26 @@ impl Script {
     }
 }
 
-/// The host function behind every `tools.<name>(...)`. Returns a JSON envelope
-/// the bootstrap unpacks: `{"output"}`, `{"error"}` (thrown as an Error) or
-/// `{"abort"}` (thrown, and the interrupt handler ends the program).
+/// The host function behind every `tools.<name>(...)`. Blocks the script
+/// thread until the caller answers, and returns a JSON envelope the bootstrap
+/// unpacks: `{"output"}`, `{"error"}` (thrown as an Error) or `{"abort"}`
+/// (thrown, and the interrupt handler ends the program).
 fn host_reply(
     to_host: &Sender<Request>,
-    from_host: &Receiver<Reply>,
     aborted: &Cell<bool>,
     name: String,
     args: String,
 ) -> String {
-    let reply = if aborted.get() || to_host.send(Request::Call { name, args }).is_err() {
+    let reply = if aborted.get() {
         Reply::Abort
     } else {
-        from_host.recv().unwrap_or(Reply::Abort)
+        // One reply channel per call. The caller answers on it, or drops it when
+        // abandoned, which wakes this thread with an Abort.
+        let (answer, awaited) = async_channel::bounded::<Reply>(1);
+        match to_host.send_blocking(Request::Call { name, args, reply: answer }) {
+            Ok(()) => awaited.recv_blocking().unwrap_or(Reply::Abort),
+            Err(_) => Reply::Abort,
+        }
     };
     match reply {
         Reply::Output(text) => json!({ "output": text }).to_string(),

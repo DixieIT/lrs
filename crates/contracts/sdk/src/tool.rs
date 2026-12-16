@@ -1,7 +1,7 @@
 //! A tool the agent may call. `ToolContext` exposes only what is strictly
 //! necessary — never another component.
 
-use crate::{FsPort, Result};
+use crate::{BoxFuture, FsPort, Result};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -41,5 +41,5 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
-    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput>;
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>>;
 }

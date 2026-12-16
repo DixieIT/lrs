@@ -6,7 +6,7 @@
 //! is the port's decision, not the tool's.
 
 use sdk::{
-    Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm, PluginManifest,
+    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm, PluginManifest,
     RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolOutput,
 };
 use serde_json::{json, Value};
@@ -59,30 +59,32 @@ impl Tool for ReadFile {
             "required": ["path"],
         })
     }
-    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let path = match path_arg(&args, ctx) {
-            Ok(p) => p,
-            Err(reason) => return Ok(ToolOutput::err(reason)),
-        };
-        let offset = args.get("offset").and_then(Value::as_i64);
-        let limit = args.get("limit").and_then(Value::as_i64);
-        let content = match ctx.fs.read(&path) {
-            Ok(text) => text,
-            Err(e) => return as_output(Err(e)),
-        };
-        if offset.is_none() && limit.is_none() {
-            if content.len() > MAX_READ_BYTES {
-                return Ok(ToolOutput::err(format!(
-                    "file is {} bytes, over the {MAX_READ_BYTES}-byte limit for one read: \
-                     read it in ranges with offset and limit",
-                    content.len(),
-                )));
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let path = match path_arg(&args, ctx) {
+                Ok(p) => p,
+                Err(reason) => return Ok(ToolOutput::err(reason)),
+            };
+            let offset = args.get("offset").and_then(Value::as_i64);
+            let limit = args.get("limit").and_then(Value::as_i64);
+            let content = match ctx.fs.read(&path).await {
+                Ok(text) => text,
+                Err(e) => return as_output(Err(e)),
+            };
+            if offset.is_none() && limit.is_none() {
+                if content.len() > MAX_READ_BYTES {
+                    return Ok(ToolOutput::err(format!(
+                        "file is {} bytes, over the {MAX_READ_BYTES}-byte limit for one read: \
+                         read it in ranges with offset and limit",
+                        content.len(),
+                    )));
+                }
+                return Ok(ToolOutput::ok(content));
             }
-            return Ok(ToolOutput::ok(content));
-        }
-        Ok(match line_range(&content, offset.unwrap_or(1), limit) {
-            Ok(text) => ToolOutput::ok(text),
-            Err(reason) => ToolOutput::err(reason),
+            Ok(match line_range(&content, offset.unwrap_or(1), limit) {
+                Ok(text) => ToolOutput::ok(text),
+                Err(reason) => ToolOutput::err(reason),
+            })
         })
     }
 }
@@ -155,33 +157,35 @@ impl Tool for EditFile {
             "required": ["path", "old", "new"],
         })
     }
-    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let path = match path_arg(&args, ctx) {
-            Ok(p) => p,
-            Err(reason) => return Ok(ToolOutput::err(reason)),
-        };
-        let (Some(old), Some(new)) = (
-            args.get("old").and_then(Value::as_str),
-            args.get("new").and_then(Value::as_str),
-        ) else {
-            return Ok(ToolOutput::err("missing string arguments `old` and `new`"));
-        };
-        let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-        let content = match ctx.fs.read(&path) {
-            Ok(text) => text,
-            Err(e) => return as_output(Err(e)),
-        };
-        let edited = match replace(&content, old, new, replace_all) {
-            Ok(edited) => edited,
-            Err(reason) => return Ok(ToolOutput::err(format!("{}: {reason}", display(&args)))),
-        };
-        let written = ctx.fs.write(&path, &edited.text).map(|()| format!(
-            "replaced {} occurrence{} in {}",
-            edited.count,
-            if edited.count == 1 { "" } else { "s" },
-            display(&args),
-        ));
-        as_output(written)
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let path = match path_arg(&args, ctx) {
+                Ok(p) => p,
+                Err(reason) => return Ok(ToolOutput::err(reason)),
+            };
+            let (Some(old), Some(new)) = (
+                args.get("old").and_then(Value::as_str),
+                args.get("new").and_then(Value::as_str),
+            ) else {
+                return Ok(ToolOutput::err("missing string arguments `old` and `new`"));
+            };
+            let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+            let content = match ctx.fs.read(&path).await {
+                Ok(text) => text,
+                Err(e) => return as_output(Err(e)),
+            };
+            let edited = match replace(&content, old, new, replace_all) {
+                Ok(edited) => edited,
+                Err(reason) => return Ok(ToolOutput::err(format!("{}: {reason}", display(&args)))),
+            };
+            let written = ctx.fs.write(&path, &edited.text).await.map(|()| format!(
+                "replaced {} occurrence{} in {}",
+                edited.count,
+                if edited.count == 1 { "" } else { "s" },
+                display(&args),
+            ));
+            as_output(written)
+        })
     }
 }
 
@@ -236,17 +240,19 @@ impl Tool for WriteFile {
             "required": ["path", "content"],
         })
     }
-    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let path = match path_arg(&args, ctx) {
-            Ok(p) => p,
-            Err(reason) => return Ok(ToolOutput::err(reason)),
-        };
-        let Some(content) = args.get("content").and_then(Value::as_str) else {
-            return Ok(ToolOutput::err("missing string argument `content`"));
-        };
-        let written = ctx.fs.write(&path, content)
-            .map(|()| format!("wrote {} bytes to {}", content.len(), display(&args)));
-        as_output(written)
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let path = match path_arg(&args, ctx) {
+                Ok(p) => p,
+                Err(reason) => return Ok(ToolOutput::err(reason)),
+            };
+            let Some(content) = args.get("content").and_then(Value::as_str) else {
+                return Ok(ToolOutput::err("missing string argument `content`"));
+            };
+            let written = ctx.fs.write(&path, content).await
+                .map(|()| format!("wrote {} bytes to {}", content.len(), display(&args)));
+            as_output(written)
+        })
     }
 }
 
@@ -288,6 +294,7 @@ impl FunctionPlugin for ToolsPlugin {
 mod tests {
     use super::*;
     use sdk::FsPort;
+    use futures_lite::future::block_on;
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -301,16 +308,28 @@ mod tests {
         }
     }
     impl FsPort for MemFs {
-        fn read(&self, path: &Path) -> Result<String> {
-            Self::inside(path)?;
-            self.0.lock().unwrap().get(path).cloned()
-                .ok_or_else(|| Error::InvalidInput(format!("{} does not exist", path.display())))
+        fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                Self::inside(path)?;
+                self.0.lock().unwrap().get(path).cloned()
+                    .ok_or_else(|| Error::InvalidInput(format!("{} does not exist", path.display())))
+            })
         }
-        fn write(&self, path: &Path, content: &str) -> Result<()> {
-            Self::inside(path)?;
-            self.0.lock().unwrap().insert(path.to_path_buf(), content.into());
-            Ok(())
+        fn write<'a>(&'a self, path: &'a Path, content: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                Self::inside(path)?;
+                self.0.lock().unwrap().insert(path.to_path_buf(), content.into());
+                Ok(())
+            })
         }
+        fn list<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// Drives one tool call to completion on the test thread.
+    fn exec(tool: &dyn Tool, args: Value, c: &ToolContext) -> Result<ToolOutput> {
+        block_on(tool.execute(args, c))
     }
 
     fn ctx(fs: Arc<MemFs>) -> ToolContext {
@@ -321,21 +340,21 @@ mod tests {
     fn write_then_read_relative_to_the_working_directory() {
         let fs = Arc::new(MemFs::default());
         let c = ctx(fs.clone());
-        let wrote = WriteFile.execute(json!({"path": "a.txt", "content": "hi"}), &c).unwrap();
+        let wrote = exec(&WriteFile, json!({"path": "a.txt", "content": "hi"}), &c).unwrap();
         assert_eq!(wrote.content, "wrote 2 bytes to a.txt");
-        assert_eq!(ReadFile.execute(json!({"path": "a.txt"}), &c).unwrap().content, "hi");
+        assert_eq!(exec(&ReadFile, json!({"path": "a.txt"}), &c).unwrap().content, "hi");
     }
 
     #[test]
     fn refusals_and_bad_arguments_reach_the_model_as_tool_errors() {
         let c = ctx(Arc::new(MemFs::default()));
-        let outside = ReadFile.execute(json!({"path": "/etc/passwd"}), &c).unwrap();
+        let outside = exec(&ReadFile, json!({"path": "/etc/passwd"}), &c).unwrap();
         assert!(outside.is_error && outside.content.contains("outside the project"), "{}", outside.content);
-        let missing = ReadFile.execute(json!({"path": "nope.txt"}), &c).unwrap();
+        let missing = exec(&ReadFile, json!({"path": "nope.txt"}), &c).unwrap();
         assert!(missing.is_error);
-        let no_path = ReadFile.execute(json!({}), &c).unwrap();
+        let no_path = exec(&ReadFile, json!({}), &c).unwrap();
         assert_eq!(no_path.content, "missing string argument `path`");
-        let no_content = WriteFile.execute(json!({"path": "x"}), &c).unwrap();
+        let no_content = exec(&WriteFile, json!({"path": "x"}), &c).unwrap();
         assert_eq!(no_content.content, "missing string argument `content`");
     }
 
@@ -356,19 +375,19 @@ mod tests {
 
     fn seeded(content: &str) -> (Arc<MemFs>, ToolContext) {
         let fs = Arc::new(MemFs::default());
-        fs.write(Path::new("/p/f.txt"), content).unwrap();
+        block_on(fs.write(Path::new("/p/f.txt"), content)).unwrap();
         let c = ctx(fs.clone());
         (fs, c)
     }
 
     fn file(fs: &MemFs) -> String {
-        fs.read(Path::new("/p/f.txt")).unwrap()
+        block_on(fs.read(Path::new("/p/f.txt"))).unwrap()
     }
 
     #[test]
     fn edit_replaces_a_unique_match() {
         let (fs, c) = seeded("a = 1\nb = 2\n");
-        let out = EditFile.execute(json!({"path": "f.txt", "old": "b = 2", "new": "b = 3"}), &c).unwrap();
+        let out = exec(&EditFile, json!({"path": "f.txt", "old": "b = 2", "new": "b = 3"}), &c).unwrap();
         assert_eq!((out.is_error, out.content.as_str()), (false, "replaced 1 occurrence in f.txt"));
         assert_eq!(file(&fs), "a = 1\nb = 3\n");
     }
@@ -381,7 +400,7 @@ mod tests {
             (json!({"path": "f.txt", "old": "", "new": "y"}), "f.txt: `old` must not be empty"),
             (json!({"path": "f.txt", "old": "a", "new": "a"}), "f.txt: `old` and `new` are the same; nothing would change"),
         ] {
-            let out = EditFile.execute(args, &c).unwrap();
+            let out = exec(&EditFile, args, &c).unwrap();
             assert_eq!((out.is_error, out.content.as_str()), (true, reason));
         }
         assert_eq!(file(&fs), "a = 1\n");
@@ -390,11 +409,11 @@ mod tests {
     #[test]
     fn an_ambiguous_edit_says_how_many_matches_unless_replace_all() {
         let (fs, c) = seeded("x\nx\nx\n");
-        let out = EditFile.execute(json!({"path": "f.txt", "old": "x", "new": "y"}), &c).unwrap();
+        let out = exec(&EditFile, json!({"path": "f.txt", "old": "x", "new": "y"}), &c).unwrap();
         assert!(out.is_error);
         assert_eq!(out.content, "f.txt: `old` occurs 3 times; include more surrounding text to make it unique, or set replace_all to true");
         assert_eq!(file(&fs), "x\nx\nx\n", "nothing written on an ambiguous edit");
-        let all = EditFile.execute(json!({"path": "f.txt", "old": "x", "new": "y", "replace_all": true}), &c).unwrap();
+        let all = exec(&EditFile, json!({"path": "f.txt", "old": "x", "new": "y", "replace_all": true}), &c).unwrap();
         assert_eq!(all.content, "replaced 3 occurrences in f.txt");
         assert_eq!(file(&fs), "y\ny\ny\n");
     }
@@ -402,7 +421,7 @@ mod tests {
     #[test]
     fn edit_matches_crlf_files_with_the_models_plain_newlines() {
         let (fs, c) = seeded("fn a() {\r\n    1\r\n}\r\n");
-        let out = EditFile.execute(json!({"path": "f.txt", "old": "{\n    1\n}", "new": "{\n    2\n}"}), &c).unwrap();
+        let out = exec(&EditFile, json!({"path": "f.txt", "old": "{\n    1\n}", "new": "{\n    2\n}"}), &c).unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(file(&fs), "fn a() {\r\n    2\r\n}\r\n", "line endings stay CRLF");
     }
@@ -410,18 +429,18 @@ mod tests {
     #[test]
     fn read_without_a_range_is_the_raw_content() {
         let (_, c) = seeded("1\n2\n3\n");
-        assert_eq!(ReadFile.execute(json!({"path": "f.txt"}), &c).unwrap().content, "1\n2\n3\n");
+        assert_eq!(exec(&ReadFile, json!({"path": "f.txt"}), &c).unwrap().content, "1\n2\n3\n");
     }
 
     #[test]
     fn read_pages_through_a_file_and_says_where_to_continue() {
         let body: String = (1..=10).map(|i| format!("line {i}\n")).collect();
         let (_, c) = seeded(&body);
-        let first = ReadFile.execute(json!({"path": "f.txt", "limit": 3}), &c).unwrap();
+        let first = exec(&ReadFile, json!({"path": "f.txt", "limit": 3}), &c).unwrap();
         assert_eq!(first.content, "line 1\nline 2\nline 3\n[lines 1–3 of 10; continue with offset=4]");
-        let middle = ReadFile.execute(json!({"path": "f.txt", "offset": 4, "limit": 3}), &c).unwrap();
+        let middle = exec(&ReadFile, json!({"path": "f.txt", "offset": 4, "limit": 3}), &c).unwrap();
         assert_eq!(middle.content, "line 4\nline 5\nline 6\n[lines 4–6 of 10; continue with offset=7]");
-        let last = ReadFile.execute(json!({"path": "f.txt", "offset": 9}), &c).unwrap();
+        let last = exec(&ReadFile, json!({"path": "f.txt", "offset": 9}), &c).unwrap();
         assert_eq!(last.content, "line 9\nline 10\n[lines 9–10 of 10]");
     }
 
@@ -429,7 +448,7 @@ mod tests {
     fn a_file_too_large_for_one_read_is_refused_with_its_size_and_the_way_out() {
         let big = "a".repeat(MAX_READ_BYTES + 1);
         let (_, c) = seeded(&big);
-        let out = ReadFile.execute(json!({"path": "f.txt"}), &c).unwrap();
+        let out = exec(&ReadFile, json!({"path": "f.txt"}), &c).unwrap();
         assert_eq!((out.is_error, out.content.as_str()), (
             true,
             "file is 262145 bytes, over the 262144-byte limit for one read: read it in ranges with offset and limit",
@@ -440,7 +459,7 @@ mod tests {
     fn a_range_of_a_large_file_is_capped_and_the_footer_continues_after_it() {
         let line = format!("{}\n", "x".repeat(1000));
         let (_, c) = seeded(&line.repeat(1000));
-        let out = ReadFile.execute(json!({"path": "f.txt", "offset": 1}), &c).unwrap();
+        let out = exec(&ReadFile, json!({"path": "f.txt", "offset": 1}), &c).unwrap();
         assert!(!out.is_error, "{}", out.content);
         let body = out.content.strip_suffix("\n[lines 1–261 of 1000; continue with offset=262]").expect("capped footer");
         assert!(body.len() <= MAX_READ_BYTES, "{} bytes", body.len());
@@ -450,7 +469,7 @@ mod tests {
     #[test]
     fn a_single_line_over_the_cap_is_refused_rather_than_looping_the_model() {
         let (_, c) = seeded(&"y".repeat(MAX_READ_BYTES + 5));
-        let out = ReadFile.execute(json!({"path": "f.txt", "limit": 1}), &c).unwrap();
+        let out = exec(&ReadFile, json!({"path": "f.txt", "limit": 1}), &c).unwrap();
         assert_eq!((out.is_error, out.content.as_str()), (
             true,
             "line 1 is 262149 bytes, over the 262144-byte limit for one read",
@@ -465,7 +484,7 @@ mod tests {
             (json!({"path": "f.txt", "offset": 0}), "offset starts at 1"),
             (json!({"path": "f.txt", "limit": 0}), "limit must be at least 1"),
         ] {
-            let out = ReadFile.execute(args, &c).unwrap();
+            let out = exec(&ReadFile, args, &c).unwrap();
             assert_eq!((out.is_error, out.content.as_str()), (true, reason));
         }
     }

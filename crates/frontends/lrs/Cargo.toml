@@ -28,6 +28,8 @@ system-prompt = { workspace = true, optional = true }
 agent-tool-presentation = { workspace = true, optional = true }
 tool-shell = { workspace = true }
 session = { workspace = true, optional = true }
+blocking = { workspace = true }
+futures-lite = { workspace = true }
 
 anyhow = { workspace = true }
 serde = { workspace = true }

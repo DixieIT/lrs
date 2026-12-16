@@ -7,7 +7,7 @@
 
 use crate::job_manager::{JobManager, TurnPreview};
 use protocol::{CommandResult, CommandSpec, Role};
-use sdk::{CommandContext, Result, SlashCommandHandler};
+use sdk::{BoxFuture, CommandContext, Result, SlashCommandHandler};
 use std::sync::Arc;
 
 pub const CONTEXT_COMMAND: &str = "context";
@@ -33,9 +33,11 @@ impl SlashCommandHandler for ContextCommand {
         }
     }
 
-    fn execute(&self, ctx: &CommandContext) -> Result<CommandResult> {
-        let preview = self.jobs.preview(&ctx.session_id, &ctx.cwd)?;
-        Ok(CommandResult { text: render(&preview), session_id: None })
+    fn execute<'a>(&'a self, ctx: &'a CommandContext) -> BoxFuture<'a, Result<CommandResult>> {
+        Box::pin(async move {
+            let preview = self.jobs.preview(&ctx.session_id, &ctx.cwd).await?;
+            Ok(CommandResult { text: render(&preview), session_id: None })
+        })
     }
 }
 

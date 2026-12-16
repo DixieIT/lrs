@@ -6,9 +6,9 @@
 
 use protocol::{CommandResult, CommandSpec, SessionMessage, ToolCallId};
 use sdk::{
-    Chunk, Config, ConfigStore, Contribution, Ctx, Disposer, Error, FunctionPlugin,
-    ModelGateway, ModelInfo, PluginForm, PluginManifest, ProviderInfo, RegistrationDecl,
-    ResolverManifest, Result, SecretVault, SlashCommandHandler, Stream,
+    BoxFuture, Chunk, ChunkStream, Config, ConfigStore, Contribution, Ctx, Disposer, Error,
+    FunctionPlugin, ModelGateway, ModelInfo, PluginForm, PluginManifest, ProviderInfo,
+    RegistrationDecl, ResolverManifest, Result, SecretVault, SlashCommandHandler,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,8 +24,8 @@ const LLAMACPP_DEFAULT_URL: &str = "http://127.0.0.1:8080/v1";
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most one reply may take in all. It is only there so that a connection the
-/// server never answers does not keep its reader thread for ever; how long the
-/// model may be silent is [`STREAM_IDLE_SECS`].
+/// server never ends does not hold its thread for ever; how long the model may be
+/// silent before it starts is [`STREAM_IDLE_SECS`].
 const STREAM_CEILING: Duration = Duration::from_secs(3600);
 /// How long a reply may go without a single byte before it is given up on. The
 /// first byte of a reply from a local model can be minutes away, while it reads a
@@ -50,15 +50,21 @@ enum Dialect {
     Anthropic,
 }
 
+/// Cheap to clone: every clone shares the same state, so a clone can be moved
+/// onto the blocking pool.
+/// The live model list, and when it was fetched.
+type CatalogCache = RwLock<Option<(Instant, Vec<ModelInfo>)>>;
+
+#[derive(Clone)]
 pub struct Gateway {
     secrets: Arc<dyn SecretVault>,
     config: Arc<dyn ConfigStore>,
-    endpoints: Vec<Endpoint>,
-    catalog: RwLock<Option<(Instant, Vec<ModelInfo>)>>,
+    endpoints: Arc<Vec<Endpoint>>,
+    catalog: Arc<CatalogCache>,
     /// What a local server reported as its window, per endpoint, with the time
     /// it was asked: a server can be restarted with another size.
-    windows: Mutex<HashMap<String, (Instant, u64)>>,
-    keys: Mutex<HashMap<String, String>>,
+    windows: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
+    keys: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Gateway {
@@ -98,10 +104,10 @@ impl Gateway {
         Self {
             secrets,
             config,
-            endpoints,
-            catalog: RwLock::new(None),
-            windows: Mutex::new(HashMap::new()),
-            keys: Mutex::new(HashMap::new()),
+            endpoints: Arc::new(endpoints),
+            catalog: Arc::new(RwLock::new(None)),
+            windows: Arc::new(Mutex::new(HashMap::new())),
+            keys: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -170,10 +176,8 @@ impl Gateway {
     }
 }
 
-impl ModelGateway for Gateway {
-    fn id(&self) -> &str { "gateway" }
-
-    fn providers(&self) -> Result<Vec<ProviderInfo>> {
+impl Gateway {
+    fn provider_list(&self) -> Result<Vec<ProviderInfo>> {
         self.endpoints.iter().map(|e| {
             let configured = !e.key_required || self.secrets
                 .get(&format!("{PROVIDER_KEY_PREFIX}{}", e.name))?
@@ -187,7 +191,7 @@ impl ModelGateway for Gateway {
         }).collect()
     }
 
-    fn models(&self) -> Result<Vec<ModelInfo>> {
+    fn catalog(&self) -> Result<Vec<ModelInfo>> {
         if let Some((at, cached)) = self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
             && at.elapsed() < CACHE_TTL
         {
@@ -195,7 +199,7 @@ impl ModelGateway for Gateway {
         }
         let mut out = Vec::new();
         let mut last_error = None;
-        for endpoint in &self.endpoints {
+        for endpoint in self.endpoints.iter() {
             let key = match self.key(&endpoint.name) {
                 Ok(k) => k,
                 Err(Error::AuthRequired { .. }) => continue,
@@ -233,11 +237,7 @@ impl ModelGateway for Gateway {
         Ok(out)
     }
 
-    fn connect(&mut self, provider: &str, key: &str) -> Result<()> {
-        self.connect_shared(provider, key)
-    }
-
-    fn connect_shared(&self, provider: &str, key: &str) -> Result<()> {
+    fn connect_now(&self, provider: &str, key: &str) -> Result<()> {
         let endpoint = self.endpoint(provider)?.clone();
         let url = format!("{}/models", endpoint.base_url);
         let response = authorized(self.agent(CONNECT_TIMEOUT)?.get(&url), key).call();
@@ -254,26 +254,16 @@ impl ModelGateway for Gateway {
         Ok(())
     }
 
-    fn default_model(&self) -> Option<String> {
-        self.config.get(DEFAULT_MODEL_KEY).ok().flatten()
-    }
-
-    fn context_limit(&self, model: &str) -> u64 {
-        let Ok(endpoint) = self.resolve_provider(model) else { return 0 };
-        if endpoint.name == "llamacpp" {
-            return self.llamacpp_window(endpoint);
-        }
-        self.models().ok()
-            .and_then(|list| list.into_iter().find(|m| m.id == model))
-            .map_or(0, |m| m.context_limit)
-    }
-
-    fn stream(
+    /// Sends one chat request and checks its status. Runs on the blocking pool:
+    /// the reply's body is then read line by line by the caller, as the
+    /// provider sends it, so the runner (and the screen) get each token when it
+    /// is generated.
+    fn open_stream(
         &self,
         model: &str,
         messages: &[SessionMessage],
         tools: &[Value],
-    ) -> Result<Stream> {
+    ) -> Result<Box<dyn Iterator<Item = Result<Chunk>> + Send>> {
         let endpoint = self.resolve_provider(model)?.clone();
         let key = self.key(&endpoint.name)?;
         // OpenRouter ids keep their vendor prefix; a direct provider drops it.
@@ -296,28 +286,69 @@ impl ModelGateway for Gateway {
             }),
         };
         let url = format!("{}/chat/completions", endpoint.base_url);
-        let agent = self.agent(STREAM_CEILING)?;
-        let idle_limit = self.stream_idle_limit();
-        let dialect = endpoint.dialect;
-        Background::spawn(idle_limit, move |send| {
-            let response = authorized(agent.post(&url), &key)
-                .header("Content-Type", "application/json")
-                .send_json(&body);
-            // A failed request is the stream's only item; a good one is read
-            // line by line as the provider sends it, so the runner (and the
-            // screen) get each token when it is generated.
-            let items: Box<dyn Iterator<Item = Result<Chunk>>> = match response {
-                Ok(response) => Box::new(SseStream::new(
-                    std::io::BufReader::new(response.into_body().into_reader()),
-                    dialect,
-                )),
-                Err(e) => Box::new(std::iter::once(Err(http_error(e)))),
-            };
-            for item in items {
-                if !send(item) {
-                    break;
-                }
-            }
+        let idle = self.stream_idle_limit();
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(STREAM_CEILING))
+                // The wait for the reply to start is the silence that is given up on.
+                .timeout_recv_response(Some(idle))
+                .build(),
+        );
+        let response = authorized(agent.post(&url), &key)
+            .header("Content-Type", "application/json")
+            .send_json(&body)
+            .map_err(|e| open_error(e, idle))?;
+        Ok(Box::new(SseStream::new(
+            std::io::BufReader::new(response.into_body().into_reader()),
+            endpoint.dialect,
+        )))
+    }
+}
+
+impl ModelGateway for Gateway {
+    fn id(&self) -> &str { "gateway" }
+
+    fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> {
+        let gateway = self.clone();
+        Box::pin(async move { blocking::unblock(move || gateway.provider_list()).await })
+    }
+
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> {
+        let gateway = self.clone();
+        Box::pin(async move { blocking::unblock(move || gateway.catalog()).await })
+    }
+
+    fn connect<'a>(&'a self, provider: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        let gateway = self.clone();
+        let (provider, key) = (provider.to_owned(), key.to_owned());
+        Box::pin(async move { blocking::unblock(move || gateway.connect_now(&provider, &key)).await })
+    }
+
+    fn default_model(&self) -> Option<String> {
+        self.config.get(DEFAULT_MODEL_KEY).ok().flatten()
+    }
+
+    fn context_limit(&self, model: &str) -> u64 {
+        let Ok(endpoint) = self.resolve_provider(model) else { return 0 };
+        if endpoint.name == "llamacpp" {
+            return self.llamacpp_window(endpoint);
+        }
+        self.catalog().ok()
+            .and_then(|list| list.into_iter().find(|m| m.id == model))
+            .map_or(0, |m| m.context_limit)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        model: &'a str,
+        messages: &'a [SessionMessage],
+        tools: &'a [Value],
+    ) -> BoxFuture<'a, Result<ChunkStream>> {
+        let gateway = self.clone();
+        let (model, messages, tools) = (model.to_owned(), messages.to_vec(), tools.to_vec());
+        Box::pin(async move {
+            let replies = blocking::unblock(move || gateway.open_stream(&model, &messages, &tools)).await?;
+            Ok(Box::pin(blocking::Unblock::new(replies)) as ChunkStream)
         })
     }
 }
@@ -575,72 +606,6 @@ fn parse_sse(raw: &str, dialect: Dialect) -> Vec<Result<Chunk>> {
     out
 }
 
-/// How long a stream waits for its next chunk before it says so.
-const IDLE_POLL: Duration = Duration::from_millis(200);
-
-/// A response read on its own thread, so the consumer is never stuck inside a
-/// blocking socket read: the request, the wait for the first byte and every
-/// later read happen there, and the consumer sees [`Chunk::Idle`] whenever
-/// nothing has arrived for a moment. That is what lets a cancel interrupt a
-/// model that is still reading a long prompt.
-///
-/// Dropping the stream drops the channel. The reader notices at the next chunk
-/// it delivers, stops, and closes the connection; a read already in progress
-/// ends when the server sends something or the stream ceiling runs out.
-///
-/// A reply that stays silent for `idle_limit` is an error. Time counts from the
-/// last thing the server sent, not from the start, so a long answer that keeps
-/// arriving is never cut, and `Idle` chunks, which are this side talking, do not
-/// reset it.
-struct Background {
-    received: std::sync::mpsc::Receiver<Result<Chunk>>,
-    idle_limit: Duration,
-    last_heard: Instant,
-    gave_up: bool,
-}
-
-impl Background {
-    fn spawn(
-        idle_limit: Duration,
-        work: impl FnOnce(&dyn Fn(Result<Chunk>) -> bool) + Send + 'static,
-    ) -> Result<Stream> {
-        let (sender, received) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("gateway-stream".into())
-            // `false` tells the reader nobody is listening any more.
-            .spawn(move || work(&|item| sender.send(item).is_ok()))
-            .map_err(|e| Error::Unavailable(format!("could not start the response reader: {e}")))?;
-        Ok(Box::new(Self { received, idle_limit, last_heard: Instant::now(), gave_up: false }))
-    }
-}
-
-impl Iterator for Background {
-    type Item = Result<Chunk>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.gave_up {
-            return None;
-        }
-        match self.received.recv_timeout(IDLE_POLL) {
-            Ok(item) => {
-                self.last_heard = Instant::now();
-                Some(item)
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if self.last_heard.elapsed() >= self.idle_limit {
-                    self.gave_up = true;
-                    return Some(Err(Error::Unavailable(format!(
-                        "no answer from the model for {} s (setting {STREAM_IDLE_KEY})",
-                        self.idle_limit.as_secs()
-                    ))));
-                }
-                Some(Ok(Chunk::Idle))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
-        }
-    }
-}
-
 /// The live body as an iterator of chunks: each `next` reads only as far as
 /// the next line that carries one.
 struct SseStream<R> {
@@ -700,6 +665,18 @@ fn map_provider_error(value: &Value) -> Error {
     }
 }
 
+/// A request that failed before its reply started. Silence past the idle limit
+/// is named as such, with the setting that controls it.
+fn open_error(error: ureq::Error, idle: Duration) -> Error {
+    if matches!(error, ureq::Error::Timeout(ureq::Timeout::RecvResponse)) {
+        return Error::Unavailable(format!(
+            "no answer from the model for {} s (setting {STREAM_IDLE_KEY})",
+            idle.as_secs()
+        ));
+    }
+    http_error(error)
+}
+
 fn http_error(error: ureq::Error) -> Error {
     if let ureq::Error::StatusCode(code) = &error {
         match *code {
@@ -714,7 +691,7 @@ fn http_error(error: ureq::Error) -> Error {
 
 /// `/model <ref>` — validates against the live catalog and persists the choice.
 struct ModelCommand {
-    gateway: Arc<Gateway>,
+    gateway: Gateway,
 }
 
 impl SlashCommandHandler for ModelCommand {
@@ -728,43 +705,28 @@ impl SlashCommandHandler for ModelCommand {
         }
     }
 
-    fn execute(&self, ctx: &sdk::CommandContext) -> Result<CommandResult> {
-        if ctx.arg.is_empty() {
-            return Ok(CommandResult {
-                text: self.gateway.default_model().unwrap_or_else(|| "none".into()),
-                session_id: None,
-            });
-        }
-        let ref_ = ctx.arg.trim();
-        let valid = self.gateway.models()?.iter().any(|m| m.id == ref_);
-        if !valid {
-            return Err(Error::InvalidInput(format!("unknown model {ref_}")));
-        }
-        self.gateway.config.set(DEFAULT_MODEL_KEY, ref_)?;
-        Ok(CommandResult { text: ref_.into(), session_id: None })
-    }
-}
-
-/// Delegating handle so the same instance can back the gateway registration
-/// and the `/model` command without duplicating state.
-struct SharedGateway(Arc<Gateway>);
-
-impl ModelGateway for SharedGateway {
-    fn id(&self) -> &str { self.0.id() }
-    fn providers(&self) -> Result<Vec<ProviderInfo>> { self.0.providers() }
-    fn models(&self) -> Result<Vec<ModelInfo>> { self.0.models() }
-    fn connect(&mut self, p: &str, k: &str) -> Result<()> { self.0.connect_shared(p, k) }
-    fn connect_shared(&self, p: &str, k: &str) -> Result<()> { self.0.connect_shared(p, k) }
-    fn default_model(&self) -> Option<String> { self.0.default_model() }
-    fn context_limit(&self, m: &str) -> u64 { self.0.context_limit(m) }
-    fn stream(&self, m: &str, msgs: &[SessionMessage], tools: &[Value]) -> Result<Stream> {
-        self.0.stream(m, msgs, tools)
+    fn execute<'a>(&'a self, ctx: &'a sdk::CommandContext) -> BoxFuture<'a, Result<CommandResult>> {
+        Box::pin(async move {
+            if ctx.arg.is_empty() {
+                return Ok(CommandResult {
+                    text: self.gateway.default_model().unwrap_or_else(|| "none".into()),
+                    session_id: None,
+                });
+            }
+            let ref_ = ctx.arg.trim();
+            let valid = self.gateway.models().await?.iter().any(|m| m.id == ref_);
+            if !valid {
+                return Err(Error::InvalidInput(format!("unknown model {ref_}")));
+            }
+            self.gateway.config.set(DEFAULT_MODEL_KEY, ref_)?;
+            Ok(CommandResult { text: ref_.into(), session_id: None })
+        })
     }
 }
 
 /// `/connect <provider> <key>` — probes the provider and persists the key.
 struct ConnectCommand {
-    gateway: Arc<Gateway>,
+    gateway: Gateway,
 }
 
 impl SlashCommandHandler for ConnectCommand {
@@ -780,30 +742,32 @@ impl SlashCommandHandler for ConnectCommand {
         }
     }
 
-    fn execute(&self, ctx: &sdk::CommandContext) -> Result<CommandResult> {
-        let mut parts = ctx.arg.split_whitespace();
-        let provider = parts.next().ok_or_else(|| {
-            Error::InvalidInput("usage: /connect <provider> <key>".into())
-        })?;
-        let key = parts.next().ok_or_else(|| {
-            Error::InvalidInput("usage: /connect <provider> <key>".into())
-        })?;
-        self.gateway.connect_shared(provider, key)?;
-        // A successful connection with no explicit model must still leave a
-        // usable default: resolve the live catalog and pin its first entry.
-        let mut text = format!("connected {provider}");
-        if self.gateway.default_model().is_none() {
-            match self.gateway.models() {
-                Ok(models) if !models.is_empty() => {
-                    let first = models[0].id.clone();
-                    self.gateway.config.set(DEFAULT_MODEL_KEY, &first)?;
-                    text.push_str(&format!("; model {first}"));
+    fn execute<'a>(&'a self, ctx: &'a sdk::CommandContext) -> BoxFuture<'a, Result<CommandResult>> {
+        Box::pin(async move {
+            let mut parts = ctx.arg.split_whitespace();
+            let provider = parts.next().ok_or_else(|| {
+                Error::InvalidInput("usage: /connect <provider> <key>".into())
+            })?;
+            let key = parts.next().ok_or_else(|| {
+                Error::InvalidInput("usage: /connect <provider> <key>".into())
+            })?;
+            self.gateway.connect(provider, key).await?;
+            // A successful connection with no explicit model must still leave a
+            // usable default: resolve the live catalog and pin its first entry.
+            let mut text = format!("connected {provider}");
+            if self.gateway.default_model().is_none() {
+                match self.gateway.models().await {
+                    Ok(models) if !models.is_empty() => {
+                        let first = models[0].id.clone();
+                        self.gateway.config.set(DEFAULT_MODEL_KEY, &first)?;
+                        text.push_str(&format!("; model {first}"));
+                    }
+                    Ok(_) => text.push_str("; no models available, use /model"),
+                    Err(e) => text.push_str(&format!("; catalog unavailable: {e}")),
                 }
-                Ok(_) => text.push_str("; no models available, use /model"),
-                Err(e) => text.push_str(&format!("; catalog unavailable: {e}")),
             }
-        }
-        Ok(CommandResult { text, session_id: None })
+            Ok(CommandResult { text, session_id: None })
+        })
     }
 }
 
@@ -844,10 +808,10 @@ impl FunctionPlugin for GatewayPlugin {
             .cloned()
             .ok_or_else(|| Error::InvalidInput("config dependency has wrong type".into()))?;
 
-        let gateway = Arc::new(Gateway::new(secrets, config));
+        let gateway = Gateway::new(secrets, config);
         let mut d = Disposer::default();
         d.push(ctx.effect(Contribution::Gateway {
-            gateway: Box::new(SharedGateway(gateway.clone())),
+            gateway: Box::new(gateway.clone()),
         })?);
         d.push(ctx.effect(Contribution::Command {
             handler: Box::new(ModelCommand { gateway: gateway.clone() }),
@@ -862,6 +826,8 @@ impl FunctionPlugin for GatewayPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_lite::future::block_on;
+    use futures_lite::StreamExt;
 
     #[test]
     fn parses_split_openai_tool_arguments_and_content() {
@@ -925,69 +891,6 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_response_yields_idle_until_the_first_chunk_arrives() {
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let mut stream = Background::spawn(Duration::from_secs(60), move |send| {
-            // The provider is still reading the prompt: nothing to send yet.
-            wait.recv().ok();
-            send(Ok(Chunk::TextDelta("hi".into())));
-        }).unwrap();
-        assert!(matches!(stream.next(), Some(Ok(Chunk::Idle))), "a silent wait must not block");
-        assert!(matches!(stream.next(), Some(Ok(Chunk::Idle))));
-        go.send(()).unwrap();
-        loop {
-            match stream.next() {
-                Some(Ok(Chunk::Idle)) => continue,
-                Some(Ok(Chunk::TextDelta(t))) => { assert_eq!(t, "hi"); break; }
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        assert!(stream.next().is_none(), "the stream ends when the reader does");
-    }
-
-    #[test]
-    fn a_reply_that_stays_silent_past_the_limit_is_an_error_naming_the_setting() {
-        let (_keep_open, wait) = std::sync::mpsc::channel::<()>();
-        let mut stream = Background::spawn(Duration::from_millis(300), move |_send| {
-            wait.recv().ok();
-        }).unwrap();
-        let outcome = loop {
-            match stream.next() {
-                Some(Ok(Chunk::Idle)) => continue,
-                other => break other,
-            }
-        };
-        match outcome {
-            Some(Err(Error::Unavailable(why))) => assert!(why.contains(STREAM_IDLE_KEY), "{why}"),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert!(stream.next().is_none(), "it gives up once");
-    }
-
-    #[test]
-    fn a_reply_that_keeps_arriving_is_never_cut_however_long_it_runs() {
-        // Longer in all than the limit, but never silent for as long as it.
-        let mut stream = Background::spawn(Duration::from_millis(450), |send| {
-            for n in 0..6 {
-                std::thread::sleep(Duration::from_millis(150));
-                if !send(Ok(Chunk::TextDelta(format!("{n}")))) {
-                    return;
-                }
-            }
-        }).unwrap();
-        let mut got = 0;
-        loop {
-            match stream.next() {
-                Some(Ok(Chunk::Idle)) => continue,
-                Some(Ok(Chunk::TextDelta(_))) => got += 1,
-                Some(other) => panic!("unexpected {other:?}"),
-                None => break,
-            }
-        }
-        assert_eq!(got, 6);
-    }
-
-    #[test]
     fn the_silence_limit_is_a_setting_with_a_default() {
         let config = Mem::default();
         let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config));
@@ -1002,32 +905,71 @@ mod tests {
         assert_eq!(gw.stream_idle_limit(), Duration::from_secs(STREAM_IDLE_SECS), "a bad value falls back");
     }
 
-    #[test]
-    fn dropping_the_stream_stops_the_reader() {
-        let (stopped, observed) = std::sync::mpsc::channel::<bool>();
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let stream = Background::spawn(Duration::from_secs(60), move |send| {
-            wait.recv().ok();
-            // Once the consumer is gone, delivering fails and the reader quits.
-            stopped.send(send(Ok(Chunk::TextDelta("late".into())))).ok();
-        }).unwrap();
-        drop(stream);
-        go.send(()).unwrap();
-        assert_eq!(observed.recv_timeout(Duration::from_secs(5)), Ok(false));
+    /// A one-shot HTTP server standing in for a local model server: it reads the
+    /// request, waits `hold`, then writes `reply` (nothing when empty) and closes.
+    fn serve(reply: &'static str, hold: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            socket.set_read_timeout(Some(Duration::from_millis(200))).ok();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = socket.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+            std::thread::sleep(hold);
+            socket.write_all(reply.as_bytes()).ok();
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    fn gateway_at(url: &str, idle_secs: Option<&str>) -> Gateway {
+        let config = Mem::default();
+        ConfigStore::set(&config, LLAMACPP_URL_KEY, url).unwrap();
+        if let Some(secs) = idle_secs {
+            ConfigStore::set(&config, STREAM_IDLE_KEY, secs).unwrap();
+        }
+        Gateway::new(Arc::new(Mem::default()), Arc::new(config))
     }
 
     #[test]
-    fn a_failed_request_reaches_the_consumer_as_the_first_item() {
-        let mut stream = Background::spawn(Duration::from_secs(60), |send| {
-            send(Err(Error::AuthRequired { provider: "p".into() }));
-        }).unwrap();
-        loop {
-            match stream.next() {
-                Some(Ok(Chunk::Idle)) => continue,
-                Some(Err(Error::AuthRequired { .. })) => break,
-                other => panic!("unexpected {other:?}"),
+    fn a_refused_request_is_the_error_of_the_call() {
+        let url = serve("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Duration::ZERO);
+        let gw = gateway_at(&url, None);
+        assert!(matches!(block_on(gw.stream("llamacpp/x", &[], &[])), Err(Error::AuthRequired { .. })));
+    }
+
+    #[test]
+    fn a_reply_silent_past_the_limit_is_an_error_naming_the_setting() {
+        let url = serve("", Duration::from_secs(3));
+        let gw = gateway_at(&url, Some("1"));
+        assert!(matches!(
+            block_on(gw.stream("llamacpp/x", &[], &[])),
+            Err(Error::Unavailable(why)) if why.contains(STREAM_IDLE_KEY)
+        ));
+    }
+
+    #[test]
+    fn a_streamed_reply_reaches_the_caller_as_chunks() {
+        let url = serve(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+             data: [DONE]\n\n",
+            Duration::ZERO,
+        );
+        let gw = gateway_at(&url, None);
+        let mut stream = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
+        let chunks = block_on(async {
+            let mut out = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                out.push(chunk);
             }
-        }
+            out
+        });
+        assert_eq!(chunks, [Ok(Chunk::TextDelta("hi".into())), Ok(Chunk::Done)]);
     }
 
     #[test]
@@ -1128,7 +1070,7 @@ mod tests {
             match chunk {
                 Chunk::TextDelta(t) => text.push_str(&t),
                 Chunk::Thinking(t) => thinking.push_str(&t),
-                Chunk::ToolCallChunk { .. } | Chunk::Usage { .. } | Chunk::Done | Chunk::Idle => {}
+                Chunk::ToolCallChunk { .. } | Chunk::Usage { .. } | Chunk::Done => {}
             }
         }
         (text, thinking)
@@ -1178,7 +1120,7 @@ mod tests {
         let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(Mem::default()));
         assert_eq!(gw.key("llamacpp").unwrap(), "", "keyless, so no Authorization header");
         assert!(matches!(gw.key("openrouter"), Err(Error::AuthRequired { .. })), "hosted ones still need a key");
-        let local = gw.providers().unwrap().into_iter().find(|p| p.id == "llamacpp").unwrap();
+        let local = block_on(gw.providers()).unwrap().into_iter().find(|p| p.id == "llamacpp").unwrap();
         assert!(local.configured);
         assert_eq!(local.base_url, "http://127.0.0.1:8080/v1");
         assert_eq!(gw.resolve_provider("llamacpp/tiel-coder-35b-a3b").unwrap().name, "llamacpp");

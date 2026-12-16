@@ -6,7 +6,7 @@
 use crate::sqlite::SqliteSessionStore;
 use protocol::{CommandResult, CommandSpec, Role, SessionId};
 use sdk::{
-    CommandContext, Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm,
+    BoxFuture, CommandContext, Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm,
     PluginManifest, RegistrationDecl, ResolverManifest, Result, SlashCommandHandler,
 };
 use std::sync::Arc;
@@ -49,12 +49,15 @@ impl SlashCommandHandler for RecallCommand {
         }
     }
 
-    fn execute(&self, ctx: &CommandContext) -> Result<CommandResult> {
-        let query = ctx.arg.trim();
-        if query.is_empty() {
-            return Ok(CommandResult { text: "usage: /recall <words>".into(), session_id: None });
-        }
-        Ok(CommandResult { text: render(query, &self.store.search(query, LIMIT)?), session_id: None })
+    fn execute<'a>(&'a self, ctx: &'a CommandContext) -> BoxFuture<'a, Result<CommandResult>> {
+        Box::pin(async move {
+            let query = ctx.arg.trim();
+            if query.is_empty() {
+                return Ok(CommandResult { text: "usage: /recall <words>".into(), session_id: None });
+            }
+            let hits = self.store.search(query, LIMIT).await?;
+            Ok(CommandResult { text: render(query, &hits), session_id: None })
+        })
     }
 }
 
@@ -110,6 +113,7 @@ impl FunctionPlugin for SessionRecallPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_lite::future::block_on;
     use sdk::SessionStore;
 
     fn ctx(arg: &str) -> CommandContext {
@@ -119,9 +123,9 @@ mod tests {
     #[test]
     fn recall_lists_sessions_with_the_id_to_resume() {
         let store = Arc::new(SqliteSessionStore::in_memory().unwrap());
-        let s = store.create("/proj").unwrap();
-        store.push(s.id.as_str(), Role::User, "come configuro il parser?".into()).unwrap();
-        let out = RecallCommand::new(store).execute(&ctx("parser")).unwrap().text;
+        let s = block_on(store.create("/proj")).unwrap();
+        block_on(store.push(s.id.as_str(), Role::User, "come configuro il parser?".into())).unwrap();
+        let out = block_on(RecallCommand::new(store).execute(&ctx("parser"))).unwrap().text;
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], format!("come configuro il parser? · {} · /proj", s.id));
         assert_eq!(lines[1], "  you: come configuro il «parser»?");
@@ -132,8 +136,8 @@ mod tests {
     fn empty_and_unmatched_queries_say_so() {
         let store = Arc::new(SqliteSessionStore::in_memory().unwrap());
         let cmd = RecallCommand::new(store);
-        assert_eq!(cmd.execute(&ctx("  ")).unwrap().text, "usage: /recall <words>");
-        assert_eq!(cmd.execute(&ctx("zebra")).unwrap().text, "nothing found for \"zebra\"");
+        assert_eq!(block_on(cmd.execute(&ctx("  "))).unwrap().text, "usage: /recall <words>");
+        assert_eq!(block_on(cmd.execute(&ctx("zebra"))).unwrap().text, "nothing found for \"zebra\"");
     }
 
     #[test]

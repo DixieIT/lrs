@@ -1,10 +1,12 @@
 //! Handles the core passes to components so they can produce effects without
 //! knowing the host infrastructure.
 
-use crate::{Error, Result};
+use crate::{BoxFuture, Result};
 use protocol::{Event, WidgetRow};
 use std::path::Path;
 
+/// Sinks and stores below are synchronous on purpose: they push into memory or
+/// touch small local files, never the network.
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: Event);
 }
@@ -28,14 +30,8 @@ pub trait ConfigStore: Send + Sync {
 /// runtime (or by a dedicated fs component registered as a port), so no tool
 /// needs to import a sibling component to read a file.
 pub trait FsPort: Send + Sync {
-    fn read(&self, _path: &Path) -> Result<String> {
-        Err(Error::PermissionDenied("read not implemented".into()))
-    }
-    fn write(&self, _path: &Path, _content: &str) -> Result<()> {
-        Err(Error::PermissionDenied("write not implemented".into()))
-    }
+    fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<String>>;
+    fn write<'a>(&'a self, path: &'a Path, content: &'a str) -> BoxFuture<'a, Result<()>>;
     /// Entries of a directory, sorted; directories end with `/`.
-    fn list(&self, _path: &Path) -> Result<Vec<String>> {
-        Err(Error::PermissionDenied("list not implemented".into()))
-    }
+    fn list<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Vec<String>>>;
 }

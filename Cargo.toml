@@ -39,6 +39,11 @@ serde_json = "1.0.151"
 toml = "1.1.4"
 thiserror = "2"
 tracing = "0.1"
+futures-core = "0.3"
+futures-lite = "2.6"
+blocking = "1.6"
+futures-timer = "3.0"
+async-channel = "2.3"
 ureq = { version = "3.3.0", default-features = false, features = ["json", "rustls"] }
 
 # Path dependencies — the only way crates may depend on each other.

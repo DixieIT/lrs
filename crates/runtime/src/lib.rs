@@ -9,7 +9,7 @@ mod widget_bus;
 
 pub use command_bus::CommandBus;
 pub use context::{ContextCommand, CONTEXT_COMMAND};
-pub use job_manager::{EventBus, JobManager, TurnController, TurnPreview};
+pub use job_manager::{JobHandle, JobManager, RunStream, TurnPreview};
 pub use registry::{LoaderCtx, Registry};
 pub use widget_bus::WidgetBus;
 

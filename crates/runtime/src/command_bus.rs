@@ -39,7 +39,7 @@ impl CommandBus {
     /// Execute a command with the full host context.
     ///
     /// `input` is the raw text after `/`, e.g. `goal refactor the parser`.
-    pub fn dispatch(
+    pub async fn dispatch(
         &self,
         input: &str,
         session_id: &str,
@@ -54,15 +54,16 @@ impl CommandBus {
             return None;
         }
         let handler = self.handler(name)?;
-        Some(handler.execute(&CommandContext {
+        let ctx = CommandContext {
             arg,
             session_id: session_id.into(),
             cwd: cwd.into(),
-        }))
+        };
+        Some(handler.execute(&ctx).await)
     }
 
     /// Convenience for the legacy host, which already parsed name and arg.
-    pub fn run_command(
+    pub async fn run_command(
         &self,
         name: &str,
         arg: &str,
@@ -72,18 +73,21 @@ impl CommandBus {
         let handler = self
             .handler(name)
             .ok_or_else(|| Error::InvalidInput(format!("unknown command /{name}")))?;
-        handler.execute(&CommandContext {
+        let ctx = CommandContext {
             arg: arg.into(),
             session_id: session.into(),
             cwd: cwd.into(),
-        })
+        };
+        handler.execute(&ctx).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdk::{Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl, ResolverManifest, PluginForm};
+    use crate::LoaderCtx;
+    use futures_lite::future::block_on;
+    use sdk::{BoxFuture, Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl, ResolverManifest, PluginForm};
     use serde_json::json;
 
     struct EchoCommand;
@@ -95,10 +99,12 @@ mod tests {
                 owner: Some("test".into()),
             }
         }
-        fn execute(&self, ctx: &CommandContext) -> Result<CommandResult> {
-            Ok(CommandResult {
-                text: format!("{}|{}|{}", ctx.arg, ctx.session_id, ctx.cwd),
-                session_id: Some(protocol::SessionId::new(ctx.session_id.clone())),
+        fn execute<'a>(&'a self, ctx: &'a CommandContext) -> BoxFuture<'a, Result<CommandResult>> {
+            Box::pin(async move {
+                Ok(CommandResult {
+                    text: format!("{}|{}|{}", ctx.arg, ctx.session_id, ctx.cwd),
+                    session_id: Some(protocol::SessionId::new(ctx.session_id.clone())),
+                })
             })
         }
     }
@@ -126,7 +132,7 @@ mod tests {
             form: PluginForm::Function, registrations: TestPlugin.registrations(),
             config_schema: None,
         });
-        let mut ctx = crate::LoaderCtx::new("test", registry.clone());
+        let mut ctx = LoaderCtx::new("test", registry.clone());
         let disposer = TestPlugin.apply(&Config::default(), &mut ctx).unwrap();
         std::mem::forget(disposer); // keep registrations alive for the test
         CommandBus::new(registry)
@@ -134,21 +140,21 @@ mod tests {
 
     #[test]
     fn dispatch_passes_arg_session_and_cwd_to_the_handler() {
-        let result = bus().dispatch("/echo hello world", "s7", "/repo").unwrap().unwrap();
+        let result = block_on(bus().dispatch("/echo hello world", "s7", "/repo")).unwrap().unwrap();
         assert_eq!(result.text, "hello world|s7|/repo");
         assert_eq!(result.session_id, Some(protocol::SessionId::new("s7")));
     }
 
     #[test]
     fn unknown_command_returns_none() {
-        assert!(bus().dispatch("/nope", "s7", "/repo").is_none());
+        assert!(block_on(bus().dispatch("/nope", "s7", "/repo")).is_none());
     }
 
     #[test]
     fn run_command_matches_dispatch() {
         let b = bus();
-        let a = b.run_command("echo", "hello", "s7", "/repo").unwrap();
-        let c = b.dispatch("/echo hello", "s7", "/repo").unwrap().unwrap();
+        let a = block_on(b.run_command("echo", "hello", "s7", "/repo")).unwrap();
+        let c = block_on(b.dispatch("/echo hello", "s7", "/repo")).unwrap().unwrap();
         assert_eq!(a, c);
     }
 }

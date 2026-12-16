@@ -3,7 +3,7 @@
 //! `discover` returns descriptors; `load` turns one into a `Capability`, which
 //! is the only thing that carries instructions and temporary tools.
 
-use crate::{Capability, Result};
+use crate::{BoxFuture, Capability, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillDescriptor {
@@ -15,6 +15,6 @@ pub struct SkillDescriptor {
 
 pub trait SkillProvider: Send + Sync {
     fn id(&self) -> &str;
-    fn discover(&self, cwd: &str) -> Result<Vec<SkillDescriptor>>;
-    fn load(&self, descriptor: &SkillDescriptor) -> Result<Box<dyn Capability>>;
+    fn discover<'a>(&'a self, cwd: &'a str) -> BoxFuture<'a, Result<Vec<SkillDescriptor>>>;
+    fn load<'a>(&'a self, descriptor: &'a SkillDescriptor) -> BoxFuture<'a, Result<Box<dyn Capability>>>;
 }

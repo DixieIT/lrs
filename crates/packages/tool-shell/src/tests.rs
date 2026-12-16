@@ -1,12 +1,23 @@
 use super::*;
-use sdk::FsPort;
+use futures_lite::future::block_on;
+use sdk::{BoxFuture, FsPort};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 struct NoFs;
-impl FsPort for NoFs {}
+impl FsPort for NoFs {
+    fn read<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(std::future::ready(Err(Error::Unavailable("no files in this test".into()))))
+    }
+    fn write<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Err(Error::Unavailable("no files in this test".into()))))
+    }
+    fn list<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(std::future::ready(Err(Error::Unavailable("no files in this test".into()))))
+    }
+}
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tool-shell-{}-{name}", std::process::id()));
@@ -36,7 +47,7 @@ fn pick<'a>(powershell: bool, posix: &'a str, ps: &'a str) -> &'a str {
 
 fn run_here(command: &str, dir: &Path) -> ToolOutput {
     let (bash, _) = local();
-    bash.execute(json!({ "command": command }), &context_in(dir, Arc::new(AtomicBool::new(false)))).unwrap()
+    block_on(bash.execute(json!({ "command": command }), &context_in(dir, Arc::new(AtomicBool::new(false))))).unwrap()
 }
 
 // Model-facing text --------------------------------------------------------
@@ -144,10 +155,10 @@ fn a_non_zero_exit_is_a_failure_that_names_the_code() {
 fn a_command_past_its_timeout_is_stopped_promptly() {
     let (bash, ps) = local();
     let started = Instant::now();
-    let out = bash.execute(
+    let out = block_on(bash.execute(
         json!({ "command": pick(ps, "sleep 30", "Start-Sleep 30"), "timeout_ms": 400 }),
         &context_in(&scratch("timeout"), Arc::new(AtomicBool::new(false))),
-    ).unwrap();
+    )).unwrap();
     assert!(out.is_error);
     assert!(out.content.ends_with("[stopped: timed out after 400 ms]"), "{}", out.content);
     assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
@@ -156,7 +167,7 @@ fn a_command_past_its_timeout_is_stopped_promptly() {
 #[test]
 fn a_missing_command_is_a_tool_error() {
     let (bash, _) = local();
-    let out = bash.execute(json!({ "command": "  " }), &context_in(&scratch("empty"), Arc::new(AtomicBool::new(false)))).unwrap();
+    let out = block_on(bash.execute(json!({ "command": "  " }), &context_in(&scratch("empty"), Arc::new(AtomicBool::new(false))))).unwrap();
     assert_eq!((out.is_error, out.content.as_str()), (true, "missing string argument `command`"));
 }
 
@@ -183,7 +194,7 @@ fn cancelling_stops_the_command_and_the_processes_it_started() {
         trigger.store(true, Ordering::SeqCst);
     });
     let started = Instant::now();
-    let result = bash.execute(json!({ "command": command }), &context_in(&dir, flag));
+    let result = block_on(bash.execute(json!({ "command": command }), &context_in(&dir, flag)));
     canceller.join().unwrap();
     assert_eq!(result.unwrap_err(), Error::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
@@ -198,7 +209,7 @@ fn cancelling_stops_the_command_and_the_processes_it_started() {
 fn the_powershell_fallback_runs_commands_in_utf8_and_reports_exit_codes() {
     let bash = Bash::new(Shell::PowerShell);
     let ctx = context_in(&scratch("powershell"), Arc::new(AtomicBool::new(false)));
-    let out = bash.execute(json!({ "command": "Write-Output 'però ✓'; exit 2" }), &ctx).unwrap();
+    let out = block_on(bash.execute(json!({ "command": "Write-Output 'però ✓'; exit 2" }), &ctx)).unwrap();
     assert!(out.is_error);
     assert_eq!(out.content, "però ✓\n[exit code 2]");
 }

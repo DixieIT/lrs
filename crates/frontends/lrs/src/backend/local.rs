@@ -11,10 +11,13 @@ use anyhow::{anyhow, Context, Result};
 use runtime::{Runtime, RuntimeBuilder};
 use sdk::{ConfigStore, SecretVault, SessionStore};
 use super::local_fs::LocalFs;
+use futures_lite::future::block_on;
+use futures_lite::StreamExt;
+use runtime::{JobHandle, RunStream};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 struct FileStore {
     path: std::path::PathBuf,
@@ -53,11 +56,15 @@ impl ConfigStore for FileStore {
     fn set(&self, key: &str, value: &str) -> sdk::Result<()> { self.write_value(key, value) }
 }
 
+/// A job the frontend knows: its control handle, and its event stream until
+/// `stream_events` takes it. The entry is removed when the stream ends.
+type Job = (JobHandle, Option<RunStream>);
+
 pub struct LocalBackend {
     runtime: Runtime,
     sessions: Arc<dyn SessionStore>,
     store: Arc<FileStore>,
-    controllers: RwLock<HashMap<JobId, runtime::TurnController>>,
+    jobs: Mutex<HashMap<JobId, Job>>,
     /// The project directory as the TUI names it, so commands see the same
     /// working directory a turn does.
     project: String,
@@ -109,14 +116,14 @@ impl LocalBackend {
             .context("building in-process runtime")?;
         Ok(Self {
             runtime, sessions, store,
-            controllers: RwLock::new(HashMap::new()),
+            jobs: Mutex::new(HashMap::new()),
             project: project.display().to_string(),
         })
     }
 
     #[cfg(test)]
     fn from_runtime(runtime: Runtime, sessions: Arc<dyn SessionStore>, store: Arc<FileStore>) -> Self {
-        Self { runtime, sessions, store, controllers: RwLock::new(HashMap::new()), project: ".".into() }
+        Self { runtime, sessions, store, jobs: Mutex::new(HashMap::new()), project: ".".into() }
     }
 
     fn gateway(&self) -> Result<Arc<dyn sdk::ModelGateway>> {
@@ -147,26 +154,25 @@ impl Backend for LocalBackend {
         // id back so the next prompt continues the same one.
         let session_id = match &req.session_id {
             Some(id) => id.clone(),
-            None => self.sessions.create(&req.cwd).map_err(|e| anyhow!(e.to_string()))?.id,
+            None => block_on(self.sessions.create(&req.cwd)).map_err(|e| anyhow!(e.to_string()))?.id,
         };
-        let job_id = self.runtime.jobs.start_run(
+        // Nothing runs until the stream is polled, in `stream_events`.
+        let (handle, stream) = block_on(self.runtime.jobs.start_run(
             session_id.as_str(),
             &req.cwd,
             &req.text,
             req.model.as_deref(),
             req.effort,
-        )?;
-        // A fast job may already be over; then there is nothing left to steer.
-        if let Some(controller) = self.runtime.jobs.control(job_id.as_str()) {
-            self.controllers.write().unwrap().insert(job_id.clone(), controller);
-        }
+        )).map_err(|e| anyhow!(e.to_string()))?;
+        let job_id = handle.id().clone();
+        self.jobs.lock().unwrap().insert(job_id.clone(), (handle, Some(stream)));
         Ok(RunResponse { session_id, job_id })
     }
 
     fn models(&self) -> Result<ModelList> {
         let gw = self.gateway()?;
         // An empty catalog before `/connect` is expected, not a startup error.
-        let models = match gw.models() {
+        let models = match block_on(gw.models()) {
             Ok(list) => list.into_iter().map(|m| m.id).collect(),
             Err(sdk::Error::AuthRequired { .. }) | Err(sdk::Error::Unavailable(_)) => vec![],
             Err(e) => return Err(anyhow!(e.to_string())),
@@ -178,7 +184,8 @@ impl Backend for LocalBackend {
     }
 
     fn providers(&self) -> Result<Vec<Provider>> {
-        Ok(self.gateway()?.providers().map_err(|e| anyhow!(e.to_string()))?
+        let providers = block_on(self.gateway()?.providers()).map_err(|e| anyhow!(e.to_string()))?;
+        Ok(providers
             .into_iter().map(|p| Provider {
                 name: p.name,
                 api_key_env: format!("{}_API_KEY", p.id.to_uppercase()),
@@ -194,7 +201,8 @@ impl Backend for LocalBackend {
     }
 
     fn connect(&self, provider: &str, key: &str) -> Result<()> {
-        self.gateway()?.connect_shared(provider, key).map_err(|e| anyhow!(e.to_string()))
+        let gw = self.gateway()?;
+        block_on(gw.connect(provider, key)).map_err(|e| anyhow!(e.to_string()))
     }
 
     fn widgets(&self, session: &SessionId) -> Result<Vec<WidgetRow>> {
@@ -211,7 +219,7 @@ impl Backend for LocalBackend {
 
     fn run_command(&self, name: &str, arg: &str, session: Option<&SessionId>) -> Result<CommandResult> {
         let session = session.map_or("", SessionId::as_str);
-        self.runtime.commands.run_command(name.trim_start_matches('/'), arg, session, &self.project)
+        block_on(self.runtime.commands.run_command(name.trim_start_matches('/'), arg, session, &self.project))
             .map_err(|e| anyhow!(e.to_string()))
     }
 
@@ -232,46 +240,44 @@ impl Backend for LocalBackend {
     fn reload(&self, cwd: &str) -> Result<RegistrySnapshot> { self.registry(cwd) }
 
     fn sessions(&self, dir: &str) -> Result<Vec<SessionRow>> {
-        self.sessions.list(Some(dir)).map_err(|e| anyhow!(e.to_string()))
+        block_on(self.sessions.list(Some(dir))).map_err(|e| anyhow!(e.to_string()))
     }
 
     fn session(&self, id: &SessionId) -> Result<Vec<SessionMessage>> {
-        self.sessions.history(id.as_str()).map_err(|e| anyhow!(e.to_string()))
+        block_on(self.sessions.history(id.as_str())).map_err(|e| anyhow!(e.to_string()))
     }
 
     fn cancel(&self, job_id: &JobId) -> Result<()> {
-        if let Some(c) = self.controllers.read().unwrap().get(job_id) { c.cancel(); }
+        let handle = self.jobs.lock().unwrap().get(job_id).map(|(h, _)| h.clone());
+        if let Some(handle) = handle { handle.cancel(); }
         Ok(())
     }
 
     fn steer(&self, job_id: &JobId, text: &str) -> Result<()> {
-        if let Some(c) = self.controllers.read().unwrap().get(job_id) { c.steer(text.into()); }
+        let handle = self.jobs.lock().unwrap().get(job_id).map(|(h, _)| h.clone());
+        if let Some(handle) = handle { handle.steer(text.into()); }
         Ok(())
     }
 
     fn stream_events(&self, job_id: &JobId, tx: Sender<Event>) -> Result<()> {
-        let bus = self.runtime.jobs.job_events(job_id.as_str())
-            .ok_or_else(|| anyhow!("unknown job {job_id}"))?;
-        let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-        // RAII: unsubscribed when this function returns. Earlier events of
-        // this job are replayed into the channel before live ones.
-        // `raw_rx` lives until this function returns and `subscription` is
-        // dropped before that, so the send cannot fail while subscribed.
-        let subscription = bus.subscribe(move |event| {
-            raw_tx.send(event).expect("job stream receiver outlives its subscription");
+        // Take the stream out: the lock is not held while events are forwarded.
+        let mut stream = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let (_, stream) = jobs.get_mut(job_id).ok_or_else(|| anyhow!("unknown job {job_id}"))?;
+            stream.take().ok_or_else(|| anyhow!("job {job_id} is already streaming"))?
+        };
+        // Polling the stream is what runs the turn.
+        block_on(async {
+            while let Some(event) = stream.next().await {
+                // The receiver is gone: stop here. Dropping the stream below
+                // cancels the turn.
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
         });
-        for event in raw_rx.iter() {
-            let terminal = matches!(event, Event::JobFinished { .. } | Event::JobFailed { .. });
-            if tx.send(event).is_err() {
-                break; // the UI stopped listening; the job keeps running
-            }
-            if terminal {
-                break;
-            }
-        }
-        drop(subscription);
-        self.controllers.write().unwrap().remove(job_id);
-        self.runtime.jobs.forget(job_id.as_str());
+        drop(stream);
+        self.jobs.lock().unwrap().remove(job_id);
         Ok(())
     }
 }
@@ -279,22 +285,28 @@ impl Backend for LocalBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdk::{Chunk, Contribution, Ctx, FunctionPlugin, ModelGateway, ModelInfo, ProviderInfo, Stream};
+    use sdk::{BoxFuture, Chunk, ChunkStream, Contribution, Ctx, FunctionPlugin, ModelGateway, ModelInfo, ProviderInfo};
+
+    /// A model response that is exactly these chunks.
+    fn chunks(items: Vec<sdk::Result<Chunk>>) -> ChunkStream {
+        Box::pin(futures_lite::stream::iter(items))
+    }
 
     struct TestGateway;
     impl ModelGateway for TestGateway {
         fn id(&self) -> &str { "gateway" }
-        fn providers(&self) -> sdk::Result<Vec<ProviderInfo>> { Ok(vec![]) }
-        fn models(&self) -> sdk::Result<Vec<ModelInfo>> {
-            Ok(vec![ModelInfo { id: "test/model".into(), provider: "test".into(), context_limit: 0 }])
+        fn providers(&self) -> BoxFuture<'_, sdk::Result<Vec<ProviderInfo>>> { Box::pin(async { Ok(vec![]) }) }
+        fn models(&self) -> BoxFuture<'_, sdk::Result<Vec<ModelInfo>>> {
+            Box::pin(async {
+                Ok(vec![ModelInfo { id: "test/model".into(), provider: "test".into(), context_limit: 0 }])
+            })
         }
-        fn connect(&mut self, _: &str, _: &str) -> sdk::Result<()> { Ok(()) }
+        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, sdk::Result<()>> { Box::pin(async { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test/model".into()) }
-        fn stream(&self, _: &str, _: &[protocol::SessionMessage], _: &[serde_json::Value]) -> sdk::Result<Stream> {
-            Ok(Box::new(vec![
-                Ok(Chunk::TextDelta("hello".into())),
-                Ok(Chunk::Done),
-            ].into_iter()))
+        fn stream<'a>(&'a self, _: &'a str, _: &'a [protocol::SessionMessage], _: &'a [serde_json::Value]) -> BoxFuture<'a, sdk::Result<ChunkStream>> {
+            Box::pin(async {
+                Ok(chunks(vec![Ok(Chunk::TextDelta("hello".into())), Ok(Chunk::Done)]))
+            })
         }
     }
     /// Apply a package the way `RuntimeBuilder` does: declare, then apply.
@@ -374,7 +386,7 @@ mod tests {
         let events: Vec<Event> = rx.try_iter().collect();
         assert!(events.iter().any(|e| matches!(e, Event::TextDelta { text } if text == "hello")));
         assert!(matches!(events.last(), Some(Event::JobFinished { .. })));
-        assert!(backend.runtime.jobs.control(first.job_id.as_str()).is_none());
+        assert!(!backend.jobs.lock().unwrap().contains_key(&first.job_id), "the finished job is forgotten");
 
         // Second prompt in the same session: only its own events, and the
         // conversation now holds both turns.
@@ -468,8 +480,8 @@ mod tests {
              let failed = ''; try {{ tools.bash({{ command: 'exit 4' }}); }} catch (e) {{ failed = e.message; }} \
              return {{ hasFile: listing.includes('a.txt'), failed }};"
         );
-        let out = tool_executor_ptc::ToolExecutorPtc::default()
-            .dispatch("run_js", serde_json::json!({ "code": code }), &tools, &ctx, &permission)
+        let out = block_on(tool_executor_ptc::ToolExecutorPtc::default()
+            .dispatch("run_js", serde_json::json!({ "code": code }), &tools, &ctx, &permission))
             .unwrap();
         assert!(!out.is_error, "{}", out.content);
         let value: serde_json::Value = serde_json::from_str(&out.content).unwrap();
@@ -483,25 +495,30 @@ mod tests {
     struct Scripted(Arc<std::sync::Mutex<Vec<Vec<protocol::SessionMessage>>>>);
     impl ModelGateway for Scripted {
         fn id(&self) -> &str { "gateway" }
-        fn providers(&self) -> sdk::Result<Vec<ProviderInfo>> { Ok(vec![]) }
-        fn models(&self) -> sdk::Result<Vec<ModelInfo>> { Ok(vec![]) }
-        fn connect(&mut self, _: &str, _: &str) -> sdk::Result<()> { Ok(()) }
+        fn providers(&self) -> BoxFuture<'_, sdk::Result<Vec<ProviderInfo>>> { Box::pin(async { Ok(vec![]) }) }
+        fn models(&self) -> BoxFuture<'_, sdk::Result<Vec<ModelInfo>>> { Box::pin(async { Ok(vec![]) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, sdk::Result<()>> { Box::pin(async { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test/model".into()) }
-        fn stream(&self, _: &str, messages: &[protocol::SessionMessage], _: &[serde_json::Value]) -> sdk::Result<Stream> {
-            let mut calls = self.0.lock().unwrap();
-            calls.push(messages.to_vec());
-            let chunks = if calls.len() == 1 {
-                vec![
-                    Ok(Chunk::ToolCallChunk {
-                        id: "call_1".into(), name: Some("read_file".into()),
-                        arguments_delta: r#"{"path":"a.txt"}"#.into(),
-                    }),
-                    Ok(Chunk::Done),
-                ]
-            } else {
-                vec![Ok(Chunk::TextDelta(format!("answer {}", calls.len()))), Ok(Chunk::Done)]
-            };
-            Ok(Box::new(chunks.into_iter()))
+        fn stream<'a>(&'a self, _: &'a str, messages: &'a [protocol::SessionMessage], _: &'a [serde_json::Value]) -> BoxFuture<'a, sdk::Result<ChunkStream>> {
+            Box::pin(async move {
+                let calls = {
+                    let mut log = self.0.lock().unwrap();
+                    log.push(messages.to_vec());
+                    log.len()
+                };
+                let items = if calls == 1 {
+                    vec![
+                        Ok(Chunk::ToolCallChunk {
+                            id: "call_1".into(), name: Some("read_file".into()),
+                            arguments_delta: r#"{"path":"a.txt"}"#.into(),
+                        }),
+                        Ok(Chunk::Done),
+                    ]
+                } else {
+                    vec![Ok(Chunk::TextDelta(format!("answer {calls}"))), Ok(Chunk::Done)]
+                };
+                Ok(chunks(items))
+            })
         }
     }
 

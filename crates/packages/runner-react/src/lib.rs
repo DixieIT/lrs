@@ -6,8 +6,9 @@
 //! payload or a concrete component.
 
 use protocol::{Event, Role, SessionMessage, ToolCallId};
+use futures_lite::StreamExt;
 use sdk::{
-    AgentRunner, Chunk, Config, Contribution, Ctx, Disposer, Error, EventSink,
+    AgentRunner, BoxFuture, Chunk, Config, Contribution, Ctx, Disposer, Error, EventSink,
     FunctionPlugin, PluginForm, PluginManifest, RegistrationDecl, ResolverManifest,
     Result, ToolOutput, TurnContext,
 };
@@ -365,7 +366,7 @@ impl ReactLoopAgent {
             .ok_or_else(|| Error::Unavailable(format!("agent \"{}\" has no model", self.id)))
     }
 
-    fn turn(
+    async fn turn(
         &self,
         tc: &TurnContext<'_>,
         sink: &dyn EventSink,
@@ -434,7 +435,7 @@ impl ReactLoopAgent {
                 if let Phase::Running { step: x, .. } = &mut s.phase { *x = step; }
             }
 
-            match self.step(tc, sink, abort, &selection) {
+            match self.step(tc, sink, abort, &selection).await {
                 Ok(StepEnd::Completed) => ending = Some(TurnEndReason::Completed),
                 Ok(StepEnd::ToolRound) => {}
                 Err(e) => {
@@ -482,7 +483,7 @@ impl ReactLoopAgent {
     /// Every way out goes through here, so the conversation is made valid in one
     /// place: whatever `run_step` left half done is closed by `close_conversation`
     /// before the error goes on. A new early return inside the step cannot forget it.
-    fn step(
+    async fn step(
         &self,
         tc: &TurnContext<'_>,
         sink: &dyn EventSink,
@@ -494,7 +495,7 @@ impl ReactLoopAgent {
             text: String::new(),
             unanswered: Vec::new(),
         };
-        let end = self.run_step(tc, sink, abort, selection, &mut flight);
+        let end = self.run_step(tc, sink, abort, selection, &mut flight).await;
         match &end {
             Ok(_) => {
                 self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).turn_messages = std::mem::take(&mut flight.messages);
@@ -511,7 +512,7 @@ impl ReactLoopAgent {
         end
     }
 
-    fn run_step(
+    async fn run_step(
         &self,
         tc: &TurnContext<'_>,
         sink: &dyn EventSink,
@@ -525,7 +526,7 @@ impl ReactLoopAgent {
         if Self::cancelled(tc, abort) {
             return Err(Error::Cancelled);
         }
-        let mut stream = tc.gateway.stream(selection, &flight.messages, &definitions)?;
+        let mut stream = tc.gateway.stream(selection, &flight.messages, &definitions).await?;
         let mut calls: Vec<PendingCall> = Vec::new();
         flight.text.clear();
         let mut usage = None;
@@ -536,10 +537,8 @@ impl ReactLoopAgent {
             if Self::cancelled(tc, abort) {
                 return Err(Error::Cancelled);
             }
-            let Some(chunk) = stream.next() else { break };
+            let Some(chunk) = stream.next().await else { break };
             match chunk? {
-                // Nothing arrived yet: the loop only needs to look again.
-                Chunk::Idle => {}
                 Chunk::TextDelta(t) => {
                     flight.text.push_str(&t);
                     sink.emit(Event::TextDelta { text: t });
@@ -608,7 +607,7 @@ impl ReactLoopAgent {
             let out: ToolOutput = match parsed {
                 Ok(args) => match tc.executor.dispatch(
                     &call.name, args, tc.tools, &tc.tool_context, tc.permission,
-                ) {
+                ).await {
                     Ok(out) => out,
                     // A stopped tool shows as stopped; its call, and every
                     // call after it, is answered by `step`.
@@ -653,7 +652,14 @@ impl ReactLoopAgent {
 
 impl AgentRunner for ReactLoopAgent {
     fn id(&self) -> &str { &self.id }
-    fn run(&self, tc: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()> {
+    fn run<'a>(&'a self, ctx: &'a TurnContext<'a>, sink: &'a dyn EventSink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.drive(ctx, sink))
+    }
+}
+
+impl ReactLoopAgent {
+    /// The body of `AgentRunner::run`: dropping its future cancels the turn.
+    async fn drive(&self, tc: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()> {
         let turn = {
             let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Every job hands over the whole session history, so each run
@@ -676,7 +682,7 @@ impl AgentRunner for ReactLoopAgent {
         let outcome = loop {
             guard += 1;
             debug_assert!(guard < 1024, "run loop did not converge");
-            match self.turn(tc, sink, &abort, turn) {
+            match self.turn(tc, sink, &abort, turn).await {
                 Ok(true) => continue,
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
@@ -787,31 +793,64 @@ impl FunctionPlugin for ReactLoopPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdk::{FsPort, ModelGateway, ModelInfo, ProviderInfo, Stream, Tool, ToolContext};
+    use futures_lite::future::block_on;
+    use sdk::{BoxFuture, ChunkStream, FsPort, ModelGateway, ModelInfo, ProviderInfo, Tool, ToolContext};
+    use std::path::Path;
+
+    /// Test-only: drive one run to completion on this thread.
+    trait RunBlocking {
+        fn run_blocking(&self, tc: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()>;
+    }
+    impl RunBlocking for ReactLoopAgent {
+        fn run_blocking(&self, tc: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()> {
+            block_on(self.run(tc, sink))
+        }
+    }
+
+    /// A finished model response over the given chunks.
+    fn model_stream<I>(items: I) -> ChunkStream
+    where
+        I: IntoIterator<Item = Result<Chunk>>,
+        I::IntoIter: Send + 'static,
+    {
+        Box::pin(futures_lite::stream::iter(items))
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]
     struct NoFs;
-    impl FsPort for NoFs {}
+    impl FsPort for NoFs {
+        fn read<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Err(Error::Unavailable("no filesystem in this test".into())) })
+        }
+        fn write<'a>(&'a self, _: &'a Path, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Err(Error::Unavailable("no filesystem in this test".into())) })
+        }
+        fn list<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+            Box::pin(async { Err(Error::Unavailable("no filesystem in this test".into())) })
+        }
+    }
 
     /// Test executor: runs the tool directly, mirroring the native package.
     struct TestExecutor;
     impl sdk::ToolExecutor for TestExecutor {
         fn name(&self) -> &str { "test" }
-        fn execute(&self, t: &dyn sdk::Tool, a: Value, c: &ToolContext,
-                   p: &sdk::PermissionCheck) -> Result<ToolOutput> {
-            p(t.name(), &a)?;
-            t.execute(a, c)
+        fn execute<'a>(&'a self, t: &'a dyn sdk::Tool, a: Value, c: &'a ToolContext, p: &'a sdk::PermissionCheck) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                p(t.name(), &a)?;
+                t.execute(a, c).await
+            })
         }
         fn definitions(&self, tools: &[&dyn Tool]) -> Vec<Value> {
             tools.iter().map(|t| json!({"name": t.name()})).collect()
         }
-        fn dispatch(&self, call: &str, a: Value, tools: &[&dyn Tool], c: &ToolContext,
-                    p: &sdk::PermissionCheck) -> Result<ToolOutput> {
-            match tools.iter().find(|t| t.name() == call) {
-                Some(t) => self.execute(*t, a, c, p),
-                None => Ok(ToolOutput::err(format!("unknown tool {call}"))),
-            }
+        fn dispatch<'a>(&'a self, call: &'a str, a: Value, tools: &'a [&'a dyn Tool], c: &'a ToolContext, p: &'a sdk::PermissionCheck) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                match tools.iter().find(|t| t.name() == call) {
+                    Some(t) => self.execute(*t, a, c, p).await,
+                    None => Ok(ToolOutput::err(format!("unknown tool {call}"))),
+                }
+            })
         }
     }
 
@@ -846,8 +885,10 @@ mod tests {
         fn name(&self) -> &str { "echo" }
         fn description(&self) -> &str { "echoes its input" }
         fn parameters_schema(&self) -> Value { json!({"type":"object"}) }
-        fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-            Ok(ToolOutput::ok(args["text"].as_str().unwrap_or("")))
+        fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                Ok(ToolOutput::ok(args["text"].as_str().unwrap_or("")))
+            })
         }
     }
 
@@ -857,34 +898,36 @@ mod tests {
     }
     impl ModelGateway for ScriptedGateway {
         fn id(&self) -> &str { "scripted" }
-        fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-        fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-        fn connect(&mut self, _p: &str, _k: &str) -> Result<()> { Ok(()) }
+        fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+        fn connect<'a>(&'a self, _p: &'a str, _k: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-        fn stream(&self, _model: &str, messages: &[SessionMessage], tools: &[Value]) -> Result<Stream> {
-            assert!(!tools.is_empty(), "active tool schemas must reach the gateway");
-            let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            if messages.iter().any(|m| m.role == Role::Tool) {
-                self.saw_tool_result.store(true, Ordering::SeqCst);
-            }
-            let chunks: Vec<Result<Chunk>> = if n == 0 {
-                vec![
-                    Ok(Chunk::ToolCallChunk {
-                        id: "c1".into(),
-                        name: Some("echo".into()),
-                        arguments_delta: "{\"te".into(),
-                    }),
-                    Ok(Chunk::ToolCallChunk {
-                        id: "c1".into(),
-                        name: None,
-                        arguments_delta: "xt\":\"hello\"}".into(),
-                    }),
-                    Ok(Chunk::Done),
-                ]
-            } else {
-                vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)]
-            };
-            Ok(Box::new(chunks.into_iter()))
+        fn stream<'a>(&'a self, _model: &'a str, messages: &'a [SessionMessage], tools: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+            Box::pin(async move {
+                assert!(!tools.is_empty(), "active tool schemas must reach the gateway");
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if messages.iter().any(|m| m.role == Role::Tool) {
+                    self.saw_tool_result.store(true, Ordering::SeqCst);
+                }
+                let chunks: Vec<Result<Chunk>> = if n == 0 {
+                    vec![
+                        Ok(Chunk::ToolCallChunk {
+                            id: "c1".into(),
+                            name: Some("echo".into()),
+                            arguments_delta: "{\"te".into(),
+                        }),
+                        Ok(Chunk::ToolCallChunk {
+                            id: "c1".into(),
+                            name: None,
+                            arguments_delta: "xt\":\"hello\"}".into(),
+                        }),
+                        Ok(Chunk::Done),
+                    ]
+                } else {
+                    vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)]
+                };
+                Ok(model_stream(chunks))
+            })
         }
     }
 
@@ -934,7 +977,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        agent.run(&tc, &sink).unwrap();
+        agent.run_blocking(&tc, &sink).unwrap();
 
         assert!(saw.load(Ordering::SeqCst), "second call must see the tool result");
         let events = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -956,19 +999,21 @@ mod tests {
         }
         impl ModelGateway for LateSteerGateway {
             fn id(&self) -> &str { "late-steer" }
-            fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-            fn stream(&self, _: &str, messages: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                if messages.iter().any(|m| m.content == "late note") {
-                    self.saw_steer.store(true, Ordering::SeqCst);
-                }
-                if n == 0 {
-                    self.steers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("late note".into());
-                }
-                Ok(Box::new(vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)].into_iter()))
+            fn stream<'a>(&'a self, _: &'a str, messages: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if messages.iter().any(|m| m.content == "late note") {
+                        self.saw_steer.store(true, Ordering::SeqCst);
+                    }
+                    if n == 0 {
+                        self.steers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("late note".into());
+                    }
+                    Ok(model_stream(vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)]))
+                })
             }
         }
 
@@ -981,7 +1026,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        agent.run(&context(&gw, &ctrl), &sink).unwrap();
+        agent.run_blocking(&context(&gw, &ctrl), &sink).unwrap();
 
         assert_eq!(gw.calls.load(Ordering::SeqCst), 2, "the steer must cost one more step");
         assert!(gw.saw_steer.load(Ordering::SeqCst), "the model must receive the steer");
@@ -998,16 +1043,18 @@ mod tests {
         struct CountingGateway { pulled: Arc<AtomicUsize> }
         impl ModelGateway for CountingGateway {
             fn id(&self) -> &str { "counting" }
-            fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-            fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-                let pulled = self.pulled.clone();
-                Ok(Box::new(std::iter::from_fn(move || {
-                    let n = pulled.fetch_add(1, Ordering::SeqCst) + 1;
-                    (n <= 5).then(|| Ok(Chunk::TextDelta(format!("chunk{n}"))))
-                })))
+            fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    let pulled = self.pulled.clone();
+                    Ok(model_stream(std::iter::from_fn(move || {
+                        let n = pulled.fetch_add(1, Ordering::SeqCst) + 1;
+                        (n <= 5).then(|| Ok(Chunk::TextDelta(format!("chunk{n}"))))
+                    })))
+                })
             }
         }
         // Flips the cancel flag once the second chunk has been shown.
@@ -1032,7 +1079,7 @@ mod tests {
         let sink = CancelOnSecond { cancelled: ctrl.cancelled.clone(), shown: AtomicUsize::new(0), inner: CollectSink::default() };
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        let outcome = agent.run(&context(&gw, &ctrl), &sink);
+        let outcome = agent.run_blocking(&context(&gw, &ctrl), &sink);
 
         assert!(matches!(outcome, Err(Error::Cancelled)), "got {outcome:?}");
         assert_eq!(pulled.load(Ordering::SeqCst), 2, "no chunk may be read after the cancel");
@@ -1051,12 +1098,14 @@ mod tests {
         struct SilentGateway;
         impl ModelGateway for SilentGateway {
             fn id(&self) -> &str { "silent" }
-            fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-            fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-                panic!("a cancelled turn must not call the model");
+            fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    panic!("a cancelled turn must not call the model");
+                })
             }
         }
         let ctrl = TestController::default();
@@ -1064,7 +1113,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        let outcome = agent.run(&context(&SilentGateway, &ctrl), &sink);
+        let outcome = agent.run_blocking(&context(&SilentGateway, &ctrl), &sink);
 
         assert!(matches!(outcome, Err(Error::Cancelled)), "got {outcome:?}");
         let roles: Vec<Role> = sink.messages().into_iter().map(|m| m.0).collect();
@@ -1075,18 +1124,20 @@ mod tests {
     struct CallsGateway { names: Vec<&'static str>, calls: AtomicUsize }
     impl ModelGateway for CallsGateway {
         fn id(&self) -> &str { "calls" }
-        fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-        fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-        fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-        fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0, "the turn must end after the cancel");
-            let chunks: Vec<Result<Chunk>> = self.names.iter().enumerate().map(|(i, name)| {
-                Ok(Chunk::ToolCallChunk {
-                    id: protocol::ToolCallId::new(format!("c{}", i + 1)), name: Some((*name).into()), arguments_delta: "{}".into(),
-                })
-            }).chain(std::iter::once(Ok(Chunk::Done))).collect();
-            Ok(Box::new(chunks.into_iter()))
+        fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+            Box::pin(async move {
+                assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0, "the turn must end after the cancel");
+                let chunks: Vec<Result<Chunk>> = self.names.iter().enumerate().map(|(i, name)| {
+                    Ok(Chunk::ToolCallChunk {
+                        id: protocol::ToolCallId::new(format!("c{}", i + 1)), name: Some((*name).into()), arguments_delta: "{}".into(),
+                    })
+                }).chain(std::iter::once(Ok(Chunk::Done))).collect();
+                Ok(model_stream(chunks))
+            })
         }
     }
 
@@ -1096,9 +1147,11 @@ mod tests {
         fn name(&self) -> &str { self.name }
         fn description(&self) -> &str { "cancels the turn while it runs" }
         fn parameters_schema(&self) -> Value { json!({"type":"object"}) }
-        fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput> {
-            self.cancelled.store(true, Ordering::SeqCst);
-            if self.fail { Err(Error::Cancelled) } else { Ok(ToolOutput::ok("ran")) }
+        fn execute<'a>(&'a self, _: Value, _: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                self.cancelled.store(true, Ordering::SeqCst);
+                if self.fail { Err(Error::Cancelled) } else { Ok(ToolOutput::ok("ran")) }
+            })
         }
     }
 
@@ -1111,7 +1164,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        let outcome = agent.run(&context_with(&gw, &ctrl, &tools), &sink);
+        let outcome = agent.run_blocking(&context_with(&gw, &ctrl, &tools), &sink);
         assert!(matches!(outcome, Err(Error::Cancelled)), "got {outcome:?}");
         sink.messages()
     }
@@ -1120,16 +1173,18 @@ mod tests {
     struct FailingGateway { said: Vec<&'static str> }
     impl ModelGateway for FailingGateway {
         fn id(&self) -> &str { "failing" }
-        fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-        fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-        fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-        fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-            let chunks: Vec<Result<Chunk>> = self.said.iter()
-                .map(|t| Ok(Chunk::TextDelta((*t).into())))
-                .chain(std::iter::once(Err(Error::Unavailable("connection lost".into()))))
-                .collect();
-            Ok(Box::new(chunks.into_iter()))
+        fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+            Box::pin(async move {
+                let chunks: Vec<Result<Chunk>> = self.said.iter()
+                    .map(|t| Ok(Chunk::TextDelta((*t).into())))
+                    .chain(std::iter::once(Err(Error::Unavailable("connection lost".into()))))
+                    .collect();
+                Ok(model_stream(chunks))
+            })
         }
     }
 
@@ -1138,7 +1193,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        let outcome = agent.run(&context(&FailingGateway { said }, &ctrl), &sink);
+        let outcome = agent.run_blocking(&context(&FailingGateway { said }, &ctrl), &sink);
         (outcome, sink.messages())
     }
 
@@ -1167,8 +1222,10 @@ mod tests {
             fn name(&self) -> &str { "broken" }
             fn description(&self) -> &str { "always fails" }
             fn parameters_schema(&self) -> Value { json!({"type":"object"}) }
-            fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput> {
-                Err(Error::Internal("disk gone".into()))
+            fn execute<'a>(&'a self, _: Value, _: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+                Box::pin(async move {
+                    Err(Error::Internal("disk gone".into()))
+                })
             }
         }
         let ctrl = TestController::default();
@@ -1177,7 +1234,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        let outcome = agent.run(&context_with(&gw, &ctrl, &tools), &sink);
+        let outcome = agent.run_blocking(&context_with(&gw, &ctrl, &tools), &sink);
 
         assert!(matches!(outcome, Err(Error::Internal(_))), "got {outcome:?}");
         let results: Vec<(String, String)> = sink.messages().into_iter()
@@ -1190,23 +1247,25 @@ mod tests {
 
     #[test]
     fn a_cancel_is_honoured_while_the_model_has_sent_nothing() {
-        // The model is still reading the prompt: the stream only says "idle".
+        // The model is still reading the prompt: its stream keeps yielding empty thinking.
         struct IdleGateway { pulled: Arc<AtomicUsize>, cancelled: Arc<AtomicBool> }
         impl ModelGateway for IdleGateway {
             fn id(&self) -> &str { "idle" }
-            fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
-            fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-                let (pulled, cancelled) = (self.pulled.clone(), self.cancelled.clone());
-                Ok(Box::new(std::iter::from_fn(move || {
-                    // The user presses escape during the third wait.
-                    if pulled.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
-                        cancelled.store(true, Ordering::SeqCst);
-                    }
-                    Some(Ok(Chunk::Idle))
-                })))
+            fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    let (pulled, cancelled) = (self.pulled.clone(), self.cancelled.clone());
+                    Ok(model_stream(std::iter::from_fn(move || {
+                        // The user presses escape during the third wait.
+                        if pulled.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                            cancelled.store(true, Ordering::SeqCst);
+                        }
+                        Some(Ok(Chunk::Thinking(String::new())))
+                    })))
+                })
             }
         }
         let ctrl = TestController::default();
@@ -1215,7 +1274,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        let outcome = agent.run(&context(&gw, &ctrl), &sink);
+        let outcome = agent.run_blocking(&context(&gw, &ctrl), &sink);
 
         assert!(matches!(outcome, Err(Error::Cancelled)), "got {outcome:?}");
         assert_eq!(pulled.load(Ordering::SeqCst), 3, "stops at the first look after the cancel");
@@ -1230,25 +1289,27 @@ mod tests {
         struct WindowGateway;
         impl ModelGateway for WindowGateway {
             fn id(&self) -> &str { "window" }
-            fn providers(&self) -> Result<Vec<ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
             fn context_limit(&self, model: &str) -> u64 { if model == "test-model" { 8_192 } else { 0 } }
-            fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<Stream> {
-                let chunks: Vec<Result<Chunk>> = vec![
-                    Ok(Chunk::TextDelta("hi".into())),
-                    Ok(Chunk::Usage { input_tokens: 100, output_tokens: 5 }),
-                    Ok(Chunk::Done),
-                ];
-                Ok(Box::new(chunks.into_iter()))
+            fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    let chunks: Vec<Result<Chunk>> = vec![
+                        Ok(Chunk::TextDelta("hi".into())),
+                        Ok(Chunk::Usage { input_tokens: 100, output_tokens: 5 }),
+                        Ok(Chunk::Done),
+                    ];
+                    Ok(model_stream(chunks))
+                })
             }
         }
         let ctrl = TestController::default();
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        agent.run(&context(&WindowGateway, &ctrl), &sink).unwrap();
+        agent.run_blocking(&context(&WindowGateway, &ctrl), &sink).unwrap();
 
         let usage: Vec<(u64, u64, u64)> = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|e| match e {
             Event::Usage { input_tokens, output_tokens, context_limit } =>
@@ -1292,7 +1353,7 @@ mod tests {
         let sink = CollectSink::default();
         let agent = ReactLoopAgent::new("s1", 0);
         agent.followup(UserMessage::user("go"));
-        agent.run(&tc, &sink).unwrap();
+        agent.run_blocking(&tc, &sink).unwrap();
         assert!(saw.load(Ordering::SeqCst));
         assert_eq!(gw.calls.load(Ordering::SeqCst), 2);
     }
@@ -1331,7 +1392,7 @@ mod tests {
             },
         };
         let sink = CollectSink::default();
-        ReactLoopAgent::new("s1", 0).run(&tc, &sink).unwrap();
+        ReactLoopAgent::new("s1", 0).run_blocking(&tc, &sink).unwrap();
         assert!(gw.calls.load(Ordering::SeqCst) >= 1, "model must be called from history");
     }
 
@@ -1380,13 +1441,15 @@ mod tests {
         struct PlainGateway(AtomicUsize);
         impl sdk::ModelGateway for PlainGateway {
             fn id(&self) -> &str { "plain" }
-            fn providers(&self) -> Result<Vec<sdk::ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<sdk::ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
-            fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<sdk::Stream> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(vec![Ok(Chunk::TextDelta("ciao!".into())), Ok(Chunk::Done)].into_iter()))
+            fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(model_stream(vec![Ok(Chunk::TextDelta("ciao!".into())), Ok(Chunk::Done)]))
+                })
             }
         }
         let plain = PlainGateway(AtomicUsize::new(0));
@@ -1402,7 +1465,7 @@ mod tests {
             },
         };
         let sink = CollectSink::default();
-        ReactLoopAgent::new("s1", 0).run(&tc, &sink).unwrap();
+        ReactLoopAgent::new("s1", 0).run_blocking(&tc, &sink).unwrap();
         assert_eq!(plain.0.load(Ordering::SeqCst), 1, "one answer must not re-enter the turn");
     }
 
@@ -1411,14 +1474,16 @@ mod tests {
         struct RecordingGateway(Mutex<Vec<String>>);
         impl sdk::ModelGateway for RecordingGateway {
             fn id(&self) -> &str { "rec" }
-            fn providers(&self) -> Result<Vec<sdk::ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<sdk::ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
-            fn stream(&self, _: &str, msgs: &[SessionMessage], _: &[Value]) -> Result<sdk::Stream> {
-                let last = msgs.last().map(|m| m.content.clone()).unwrap_or_default();
-                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(last);
-                Ok(Box::new(vec![Ok(Chunk::TextDelta("ok".into())), Ok(Chunk::Done)].into_iter()))
+            fn stream<'a>(&'a self, _: &'a str, msgs: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    let last = msgs.last().map(|m| m.content.clone()).unwrap_or_default();
+                    self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(last);
+                    Ok(model_stream(vec![Ok(Chunk::TextDelta("ok".into())), Ok(Chunk::Done)]))
+                })
             }
         }
         let gw = RecordingGateway(Mutex::new(vec![]));
@@ -1438,7 +1503,7 @@ mod tests {
                     cancellation_token: Arc::new(|| false), fs: Arc::new(NoFs),
                 },
             };
-            agent.run(&tc, &CollectSink::default()).unwrap();
+            agent.run_blocking(&tc, &CollectSink::default()).unwrap();
         }
         assert_eq!(*gw.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec!["first".to_string(), "second".to_string()]);
     }
@@ -1448,12 +1513,14 @@ mod tests {
         struct FailingGateway;
         impl sdk::ModelGateway for FailingGateway {
             fn id(&self) -> &str { "fail" }
-            fn providers(&self) -> Result<Vec<sdk::ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<sdk::ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
-            fn stream(&self, _: &str, _: &[SessionMessage], _: &[Value]) -> Result<sdk::Stream> {
-                Err(Error::AuthRequired { provider: "p".into() })
+            fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    Err(Error::AuthRequired { provider: "p".into() })
+                })
             }
         }
         let history = vec![SessionMessage {
@@ -1469,7 +1536,7 @@ mod tests {
             },
         };
         let agent = ReactLoopAgent::new("s1", 0);
-        assert!(matches!(agent.run(&tc, &CollectSink::default()), Err(Error::AuthRequired { .. })));
+        assert!(matches!(agent.run_blocking(&tc, &CollectSink::default()), Err(Error::AuthRequired { .. })));
         assert_eq!(agent.status(), AgentStatus::Idle, "a failed run must not leave the agent running");
     }
 
@@ -1479,24 +1546,26 @@ mod tests {
         struct Recording(Mutex<Vec<Vec<SessionMessage>>>);
         impl sdk::ModelGateway for Recording {
             fn id(&self) -> &str { "rec" }
-            fn providers(&self) -> Result<Vec<sdk::ProviderInfo>> { Ok(vec![]) }
-            fn models(&self) -> Result<Vec<sdk::ModelInfo>> { Ok(vec![]) }
-            fn connect(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+            fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
-            fn stream(&self, _: &str, msgs: &[SessionMessage], _: &[Value]) -> Result<sdk::Stream> {
-                let mut calls = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                calls.push(msgs.to_vec());
-                let chunks = if calls.len() == 1 {
-                    vec![
-                        Ok(Chunk::TextDelta("checking".into())),
-                        Ok(Chunk::ToolCallChunk { id: "c1".into(), name: Some("echo".into()), arguments_delta: "{\"text\":\"hi\"}".into() }),
-                        Ok(Chunk::ToolCallChunk { id: "c2".into(), name: Some("echo".into()), arguments_delta: "{not json".into() }),
-                        Ok(Chunk::Done),
-                    ]
-                } else {
-                    vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)]
-                };
-                Ok(Box::new(chunks.into_iter()))
+            fn stream<'a>(&'a self, _: &'a str, msgs: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
+                Box::pin(async move {
+                    let mut calls = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    calls.push(msgs.to_vec());
+                    let chunks = if calls.len() == 1 {
+                        vec![
+                            Ok(Chunk::TextDelta("checking".into())),
+                            Ok(Chunk::ToolCallChunk { id: "c1".into(), name: Some("echo".into()), arguments_delta: "{\"text\":\"hi\"}".into() }),
+                            Ok(Chunk::ToolCallChunk { id: "c2".into(), name: Some("echo".into()), arguments_delta: "{not json".into() }),
+                            Ok(Chunk::Done),
+                        ]
+                    } else {
+                        vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)]
+                    };
+                    Ok(model_stream(chunks))
+                })
             }
         }
         let gw = Recording(Mutex::new(vec![]));
@@ -1513,7 +1582,7 @@ mod tests {
             },
         };
         let sink = CollectSink::default();
-        ReactLoopAgent::new("s1", 0).run(&tc, &sink).unwrap();
+        ReactLoopAgent::new("s1", 0).run_blocking(&tc, &sink).unwrap();
         let calls = gw.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let second = &calls[1];
         let roles: Vec<Role> = second.iter().map(|m| m.role).collect();

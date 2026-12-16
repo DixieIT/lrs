@@ -21,7 +21,7 @@ pub use ports::{
     DefaultModel, PermissionCheck, Scope, SystemPrompt, ToolExecutor, ToolPresentation, Tools,
 };
 pub use error::Error;
-pub use gateway::{Chunk, ModelGateway, ModelInfo, ProviderInfo, Stream};
+pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use mcp::McpProvider;
 pub use plugin::{
     Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, InjectCtx,
@@ -57,3 +57,11 @@ pub use service_keys::{
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The future every async port returns. Boxed by hand (no macro) so ports stay
+/// dyn-compatible and their signatures read as plain Rust. Implement with
+/// `Box::pin(async move { .. })`.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// A boxed stream of items, the async counterpart of an iterator.
+pub type BoxStream<'a, T> = std::pin::Pin<Box<dyn futures_core::Stream<Item = T> + Send + 'a>>;

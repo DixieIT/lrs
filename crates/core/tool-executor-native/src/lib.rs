@@ -2,7 +2,7 @@
 //! tool, and respects cancellation from the injected `ToolContext`.
 
 use sdk::{
-    Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm, PluginManifest,
+    BoxFuture, Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm, PluginManifest,
     RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolExecutor, ToolOutput,
 };
 use serde_json::Value;
@@ -15,23 +15,25 @@ impl ToolExecutor for ToolExecutorNative {
         "native"
     }
 
-    fn execute(
-        &self,
-        tool: &dyn Tool,
+    fn execute<'a>(
+        &'a self,
+        tool: &'a dyn Tool,
         args: Value,
-        ctx: &ToolContext,
-        permission: &sdk::PermissionCheck,
-    ) -> Result<ToolOutput> {
-        permission(tool.name(), &args)?;
-        // After the decision, before the tool: a malformed call is reported to
-        // the model with the field and the type it expected, and never runs.
-        if let Err(problems) = tool_schema::validate_args(&tool.parameters_schema(), &args) {
-            return Ok(ToolOutput::err(format!("invalid arguments for {}: {problems}", tool.name())));
-        }
-        if ctx.is_cancelled() {
-            return Err(sdk::Error::Cancelled);
-        }
-        tool.execute(args, ctx)
+        ctx: &'a ToolContext,
+        permission: &'a sdk::PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            permission(tool.name(), &args)?;
+            // After the decision, before the tool: a malformed call is reported to
+            // the model with the field and the type it expected, and never runs.
+            if let Err(problems) = tool_schema::validate_args(&tool.parameters_schema(), &args) {
+                return Ok(ToolOutput::err(format!("invalid arguments for {}: {problems}", tool.name())));
+            }
+            if ctx.is_cancelled() {
+                return Err(sdk::Error::Cancelled);
+            }
+            tool.execute(args, ctx).await
+        })
     }
 
     fn definitions(&self, tools: &[&dyn Tool]) -> Vec<Value> {
@@ -42,18 +44,20 @@ impl ToolExecutor for ToolExecutorNative {
         })).collect()
     }
 
-    fn dispatch(
-        &self,
-        call: &str,
+    fn dispatch<'a>(
+        &'a self,
+        call: &'a str,
         args: Value,
-        tools: &[&dyn Tool],
-        ctx: &ToolContext,
-        permission: &sdk::PermissionCheck,
-    ) -> Result<ToolOutput> {
-        match tools.iter().find(|t| t.name() == call) {
-            Some(tool) => self.execute(*tool, args, ctx, permission),
-            None => Ok(ToolOutput::err(format!("unknown tool {call}"))),
-        }
+        tools: &'a [&'a dyn Tool],
+        ctx: &'a ToolContext,
+        permission: &'a sdk::PermissionCheck,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            match tools.iter().find(|t| t.name() == call) {
+                Some(tool) => self.execute(*tool, args, ctx, permission).await,
+                None => Ok(ToolOutput::err(format!("unknown tool {call}"))),
+            }
+        })
     }
 }
 
@@ -110,17 +114,28 @@ impl FunctionPlugin for NativeExecutorPlugin {
 mod tests {
     use super::*;
     use sdk::{FsPort, ToolOutput};
+    use futures_lite::future::block_on;
 
     struct DenyFs;
-    impl FsPort for DenyFs {}
+    impl FsPort for DenyFs {
+        fn read<'a>(&'a self, path: &'a std::path::Path) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move { Err(sdk::Error::PermissionDenied(path.display().to_string())) })
+        }
+        fn write<'a>(&'a self, path: &'a std::path::Path, _content: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move { Err(sdk::Error::PermissionDenied(path.display().to_string())) })
+        }
+        fn list<'a>(&'a self, path: &'a std::path::Path) -> BoxFuture<'a, Result<Vec<String>>> {
+            Box::pin(async move { Err(sdk::Error::PermissionDenied(path.display().to_string())) })
+        }
+    }
 
     struct EchoTool;
     impl Tool for EchoTool {
         fn name(&self) -> &str { "echo" }
         fn description(&self) -> &str { "" }
         fn parameters_schema(&self) -> Value { serde_json::json!({}) }
-        fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-            Ok(ToolOutput::ok(args["text"].as_str().unwrap_or("")))
+        fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move { Ok(ToolOutput::ok(args["text"].as_str().unwrap_or(""))) })
         }
     }
 
@@ -135,34 +150,34 @@ mod tests {
 
     #[test]
     fn denies_when_permission_rejects() {
-        let err = ToolExecutorNative.execute(
+        let err = block_on(ToolExecutorNative.execute(
             &EchoTool,
             serde_json::json!({"text": "hi"}),
             &context(false),
             &|_, _| Err(sdk::Error::PermissionDenied("echo".into())),
-        ).unwrap_err();
+        )).unwrap_err();
         assert!(matches!(err, sdk::Error::PermissionDenied(_)));
     }
 
     #[test]
     fn respects_cancellation() {
-        let err = ToolExecutorNative.execute(
+        let err = block_on(ToolExecutorNative.execute(
             &EchoTool,
             serde_json::json!({"text": "hi"}),
             &context(true),
             &|_, _| Ok(()),
-        ).unwrap_err();
+        )).unwrap_err();
         assert_eq!(err, sdk::Error::Cancelled);
     }
 
     #[test]
     fn returns_tool_output_when_allowed_and_live() {
-        let out = ToolExecutorNative.execute(
+        let out = block_on(ToolExecutorNative.execute(
             &EchoTool,
             serde_json::json!({"text": "hi"}),
             &context(false),
             &|_, _| Ok(()),
-        ).unwrap();
+        )).unwrap();
         assert_eq!(out.content, "hi");
         assert!(!out.is_error);
     }
@@ -175,18 +190,20 @@ mod tests {
         fn parameters_schema(&self) -> Value {
             serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]})
         }
-        fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ToolOutput::ok("ran"))
+        fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ToolOutput::ok("ran"))
+            })
         }
     }
 
     #[test]
     fn invalid_arguments_are_a_tool_error_and_the_tool_never_runs() {
         let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let out = ToolExecutorNative.execute(
+        let out = block_on(ToolExecutorNative.execute(
             &Strict(runs.clone()), serde_json::json!({"path": 7}), &context(false), &|_, _| Ok(()),
-        ).unwrap();
+        )).unwrap();
         assert!(out.is_error);
         assert_eq!(out.content, "invalid arguments for strict: `path` must be string, got a number (7)");
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -194,10 +211,10 @@ mod tests {
 
     #[test]
     fn a_denial_wins_over_a_validation_error() {
-        let err = ToolExecutorNative.execute(
+        let err = block_on(ToolExecutorNative.execute(
             &Strict(Default::default()), serde_json::json!({}), &context(false),
             &|name, _| Err(sdk::Error::PermissionDenied(name.into())),
-        ).unwrap_err();
+        )).unwrap_err();
         assert_eq!(err, sdk::Error::PermissionDenied("strict".into()));
     }
 
@@ -207,13 +224,13 @@ mod tests {
         let defs = ToolExecutorNative.definitions(&tools);
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0]["name"], "echo");
-        let out = ToolExecutorNative.dispatch(
+        let out = block_on(ToolExecutorNative.dispatch(
             "echo", serde_json::json!({"text": "hi"}), &tools, &context(false), &|_, _| Ok(()),
-        ).unwrap();
+        )).unwrap();
         assert_eq!(out.content, "hi");
-        let unknown = ToolExecutorNative.dispatch(
+        let unknown = block_on(ToolExecutorNative.dispatch(
             "nope", Value::Null, &tools, &context(false), &|_, _| Ok(()),
-        ).unwrap();
+        )).unwrap();
         assert!(unknown.is_error);
     }
 }

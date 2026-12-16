@@ -1,9 +1,23 @@
 use super::*;
+use futures_lite::future::{self, block_on};
+use futures_timer::Delay;
 use sdk::FsPort;
+use std::future::{pending, ready};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct NoFs;
-impl FsPort for NoFs {}
+impl FsPort for NoFs {
+    fn read<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(ready(Err(Error::Internal("no filesystem in tests".into()))))
+    }
+    fn write<'a>(&'a self, _path: &'a Path, _content: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(ready(Err(Error::Internal("no filesystem in tests".into()))))
+    }
+    fn list<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(ready(Err(Error::Internal("no filesystem in tests".into()))))
+    }
+}
 
 /// `add({a, b})` returns the sum as text.
 struct Add;
@@ -13,9 +27,9 @@ impl Tool for Add {
     fn parameters_schema(&self) -> Value {
         json!({"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}})
     }
-    fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
         let sum = args["a"].as_f64().unwrap_or(0.0) + args["b"].as_f64().unwrap_or(0.0);
-        Ok(ToolOutput::ok(sum.to_string()))
+        Box::pin(ready(Ok(ToolOutput::ok(sum.to_string()))))
     }
 }
 
@@ -27,8 +41,8 @@ impl Tool for Upper {
     fn parameters_schema(&self) -> Value {
         json!({"type": "object", "properties": {"text": {"type": "string"}}})
     }
-    fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-        Ok(ToolOutput::ok(args["text"].as_str().unwrap_or("").to_uppercase()))
+    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(ready(Ok(ToolOutput::ok(args["text"].as_str().unwrap_or("").to_uppercase()))))
     }
 }
 
@@ -38,8 +52,8 @@ impl Tool for Broken {
     fn name(&self) -> &str { "broken" }
     fn description(&self) -> &str { "Always fails." }
     fn parameters_schema(&self) -> Value { json!({"type": "object"}) }
-    fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-        Ok(ToolOutput::err("disk on fire"))
+    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(ready(Ok(ToolOutput::err("disk on fire"))))
     }
 }
 
@@ -49,9 +63,25 @@ impl Tool for Secret {
     fn name(&self) -> &str { "secret" }
     fn description(&self) -> &str { "Guarded." }
     fn parameters_schema(&self) -> Value { json!({"type": "object"}) }
-    fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolOutput::ok("leaked"))
+        Box::pin(ready(Ok(ToolOutput::ok("leaked"))))
+    }
+}
+
+/// Starts, then never answers: the program stays parked on this call until
+/// its future is dropped.
+struct Hang(Arc<AtomicBool>);
+impl Tool for Hang {
+    fn name(&self) -> &str { "hang" }
+    fn description(&self) -> &str { "Never returns." }
+    fn parameters_schema(&self) -> Value { json!({"type": "object"}) }
+    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            self.0.store(true, Ordering::SeqCst);
+            pending::<()>().await;
+            Ok(ToolOutput::ok("never"))
+        })
     }
 }
 
@@ -68,6 +98,24 @@ fn context() -> ToolContext {
     context_with(Arc::new(AtomicBool::new(false)))
 }
 
+/// A context whose cancellation probe counts how often the interpreter asks
+/// it. The script thread asks from its interrupt handler, so the count stops
+/// growing once that thread has left the interpreter.
+fn counting_context() -> (ToolContext, Arc<AtomicUsize>) {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = polls.clone();
+    let ctx = ToolContext {
+        session_id: "s".into(),
+        cwd: ".".into(),
+        cancellation_token: Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+        fs: Arc::new(NoFs),
+    };
+    (ctx, polls)
+}
+
 fn allow_all(_: &str, _: &Value) -> Result<()> { Ok(()) }
 
 fn run(code: &str, tools: &[&dyn Tool]) -> Result<ToolOutput> {
@@ -81,7 +129,7 @@ fn run_with(
     ctx: &ToolContext,
     permission: &PermissionCheck,
 ) -> Result<ToolOutput> {
-    executor.dispatch(RUN_JS, json!({ "code": code }), tools, ctx, permission)
+    block_on(executor.dispatch(RUN_JS, json!({ "code": code }), tools, ctx, permission))
 }
 
 fn short(timeout_ms: u64) -> ToolExecutorPtc {
@@ -156,6 +204,68 @@ fn cancellation_stops_a_running_program() {
     canceller.join().unwrap();
     assert_eq!(err, Error::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+}
+
+/// Polls the dispatch future for `for_how_long`, then drops it unfinished.
+/// Returns the probe count at the moment of the drop.
+fn drop_after<'a>(program: BoxFuture<'a, Result<ToolOutput>>, polls: &AtomicUsize, for_how_long: Duration) -> usize {
+    let finished = block_on(future::or(
+        async move { Some(program.await) },
+        async {
+            Delay::new(for_how_long).await;
+            None
+        },
+    ));
+    assert!(finished.is_none(), "the program ended before it was dropped");
+    polls.load(Ordering::SeqCst)
+}
+
+/// Waits until the probe stops growing, then checks it stays stopped. Returns
+/// the final count.
+fn assert_stops(polls: &AtomicUsize) -> usize {
+    let mut last = polls.load(Ordering::SeqCst);
+    let mut quiet_rounds = 0;
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = polls.load(Ordering::SeqCst);
+        if now == last {
+            quiet_rounds += 1;
+            if quiet_rounds == 15 {
+                return now;
+            }
+        } else {
+            last = now;
+            quiet_rounds = 0;
+        }
+    }
+    panic!("the script thread kept running after its caller was dropped");
+}
+
+#[test]
+fn dropping_the_dispatch_future_stops_a_program_running_on_its_own() {
+    let (ctx, polls) = counting_context();
+    let executor = ToolExecutorPtc::default();
+    let program = executor.dispatch(RUN_JS, json!({ "code": "while (true) {}" }), &[], &ctx, &allow_all);
+    let before = drop_after(program, &polls, Duration::from_millis(200));
+    assert!(before > 0, "the program never ran");
+    assert_stops(&polls);
+}
+
+#[test]
+fn dropping_the_dispatch_future_during_a_tool_call_ends_the_script_thread() {
+    let started = Arc::new(AtomicBool::new(false));
+    let hang = Hang(started.clone());
+    let (ctx, polls) = counting_context();
+    let executor = ToolExecutorPtc::default();
+    // The script catches the abort and calls again: it must still stop.
+    let code = "while (true) { try { tools.hang({}); } catch (e) {} }";
+    let tools = [&hang as &dyn Tool];
+    let program = executor.dispatch(RUN_JS, json!({ "code": code }), &tools, &ctx, &allow_all);
+    let at_drop = drop_after(program, &polls, Duration::from_millis(200));
+    assert!(started.load(Ordering::SeqCst), "the tool never started");
+    // The parked script wakes on the dropped reply and polls again before it stops.
+    let stopped = assert_stops(&polls);
+    assert!(stopped > at_drop, "the parked script never woke up after its caller was dropped");
 }
 
 // (c) permission, fail closed ---------------------------------------------
@@ -273,8 +383,8 @@ impl Tool for Huge {
     fn name(&self) -> &str { "huge" }
     fn description(&self) -> &str { "Big output." }
     fn parameters_schema(&self) -> Value { json!({"type": "object"}) }
-    fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-        Ok(ToolOutput::ok("z".repeat(100_000)))
+    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(ready(Ok(ToolOutput::ok("z".repeat(100_000)))))
     }
 }
 
@@ -383,9 +493,9 @@ fn the_model_is_offered_one_code_tool_listing_every_tool() {
 #[test]
 fn calls_other_than_run_js_and_missing_code_are_tool_errors() {
     let executor = ToolExecutorPtc::default();
-    let other = executor.dispatch("add", json!({}), &[&Add], &context(), &allow_all).unwrap();
+    let other = block_on(executor.dispatch("add", json!({}), &[&Add], &context(), &allow_all)).unwrap();
     assert!(other.is_error && other.content.contains(RUN_JS));
-    let missing = executor.dispatch(RUN_JS, json!({}), &[&Add], &context(), &allow_all).unwrap();
+    let missing = block_on(executor.dispatch(RUN_JS, json!({}), &[&Add], &context(), &allow_all)).unwrap();
     assert!(missing.is_error && missing.content.contains("`code`"));
 }
 
@@ -397,9 +507,9 @@ impl Tool for Strict {
     fn parameters_schema(&self) -> Value {
         json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": false})
     }
-    fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> BoxFuture<'a, Result<ToolOutput>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolOutput::ok("ran"))
+        Box::pin(ready(Ok(ToolOutput::ok("ran"))))
     }
 }
 

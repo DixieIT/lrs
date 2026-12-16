@@ -1,6 +1,6 @@
 //! Executes one turn. Never talks to the UI: emits `Event` on an `EventSink`.
 
-use crate::{EventSink, ModelGateway, PermissionCheck, Result, Tool, ToolContext, ToolExecutor, ToolPresentation};
+use crate::{BoxFuture, EventSink, ModelGateway, PermissionCheck, Result, Tool, ToolContext, ToolExecutor, ToolPresentation};
 use protocol::{Effort, SessionMessage};
 use std::sync::Arc;
 
@@ -41,5 +41,7 @@ pub trait TurnControl: Send + Sync {
 pub trait AgentRunner: Send + Sync {
     /// Stable registration id, used by undo and by select_runner().
     fn id(&self) -> &str;
-    fn run(&self, ctx: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()>;
+    /// Drive one turn to completion. The runtime polls the returned future;
+    /// dropping it cancels the turn.
+    fn run<'a>(&'a self, ctx: &'a TurnContext<'a>, sink: &'a dyn EventSink) -> BoxFuture<'a, Result<()>>;
 }

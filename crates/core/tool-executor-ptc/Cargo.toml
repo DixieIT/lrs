@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 protocol = { workspace = true }
 sdk = { workspace = true }
+async-channel = { workspace = true }
+futures-lite = { workspace = true }
+futures-timer = { workspace = true }
 serde_json = { workspace = true }
 tool-schema = { workspace = true }
 rquickjs = { version = "=0.14.0", default-features = false, features = ["allocator"] }
