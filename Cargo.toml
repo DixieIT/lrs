@@ -14,6 +14,7 @@ members = [
     "crates/core/scope",
     "crates/core/session",
     "crates/packages/gateway",
+    "crates/packages/http-client",
     "crates/packages/runner-react",
     "crates/packages/tool-shell",
     "crates/support/tool-schema",
@@ -44,7 +45,14 @@ futures-lite = "2.6"
 blocking = "1.6"
 futures-timer = "3.0"
 async-channel = "2.3"
-ureq = { version = "3.3.0", default-features = false, features = ["json", "rustls"] }
+hyper = { version = "1.13", default-features = false, features = ["client", "http1"] }
+http-body-util = "0.1"
+async-net = "2.0"
+futures-io = "0.3"
+futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+base64 = "0.22"
 
 # Path dependencies — the only way crates may depend on each other.
 protocol = { path = "crates/contracts/protocol" }
@@ -61,6 +69,7 @@ tools = { path = "crates/core/tools" }
 scope = { path = "crates/core/scope" }
 session = { path = "crates/core/session" }
 gateway = { path = "crates/packages/gateway" }
+http-client = { path = "crates/packages/http-client" }
 tool-shell = { path = "crates/packages/tool-shell" }
 # Technical support crates: no domain and no workspace dependencies of their own.
 tool-schema = { path = "crates/support/tool-schema" }

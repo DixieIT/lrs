@@ -1,19 +1,25 @@
 //! Multi-provider `ModelGateway`: live catalog, credential probe, persistent
-//! defaults and SSE streaming. All provider traffic goes through `ureq`.
+//! defaults and SSE streaming. All provider traffic goes through the
+//! `HttpClient` port the host injects; nothing here blocks.
 //!
-//! Host dependencies (`SecretVault`, `ConfigStore`) arrive through
-//! `ctx.get(...)`; the package never imports a concrete persistence component.
+//! Host dependencies (`SecretVault`, `ConfigStore`, `HttpClient`) arrive through
+//! `ctx.get(...)`; the package never imports a concrete persistence or transport
+//! component.
 
+use futures_lite::StreamExt;
 use protocol::{CommandResult, CommandSpec, SessionMessage, ToolCallId};
 use sdk::{
-    BoxFuture, Chunk, ChunkStream, Config, ConfigStore, Contribution, Ctx, Disposer, Error,
-    FunctionPlugin, ModelGateway, ModelInfo, PluginForm, PluginManifest, ProviderInfo,
-    RegistrationDecl, ResolverManifest, Result, SecretVault, SlashCommandHandler,
+    BoxFuture, BoxStream, Chunk, ChunkStream, Config, ConfigStore, Contribution, Ctx, Disposer,
+    Error, FunctionPlugin, HttpClient, HttpMethod, HttpRequest, HttpResponse, ModelGateway,
+    ModelInfo, PluginForm, PluginManifest, ProviderInfo, RegistrationDecl, ResolverManifest,
+    Result, SecretVault, SlashCommandHandler,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 const PROVIDER_KEY_PREFIX: &str = "gateway.key.";
@@ -22,9 +28,10 @@ const DEFAULT_MODEL_KEY: &str = "gateway.default_model";
 const LLAMACPP_URL_KEY: &str = "gateway.llamacpp.base_url";
 const LLAMACPP_DEFAULT_URL: &str = "http://127.0.0.1:8080/v1";
 const CACHE_TTL: Duration = Duration::from_secs(300);
+/// Time to the reply head for catalog and credential requests.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most one reply may take in all. It is only there so that a connection the
-/// server never ends does not hold its thread for ever; how long the model may be
+/// server never ends does not hold its task for ever; how long the model may be
 /// silent before it starts is [`STREAM_IDLE_SECS`].
 const STREAM_CEILING: Duration = Duration::from_secs(3600);
 /// How long a reply may go without a single byte before it is given up on. The
@@ -50,15 +57,15 @@ enum Dialect {
     Anthropic,
 }
 
-/// Cheap to clone: every clone shares the same state, so a clone can be moved
-/// onto the blocking pool.
 /// The live model list, and when it was fetched.
 type CatalogCache = RwLock<Option<(Instant, Vec<ModelInfo>)>>;
 
+/// Cheap to clone: every clone shares the same state.
 #[derive(Clone)]
 pub struct Gateway {
     secrets: Arc<dyn SecretVault>,
     config: Arc<dyn ConfigStore>,
+    http: Arc<dyn HttpClient>,
     endpoints: Arc<Vec<Endpoint>>,
     catalog: Arc<CatalogCache>,
     /// What a local server reported as its window, per endpoint, with the time
@@ -68,7 +75,7 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    pub fn new(secrets: Arc<dyn SecretVault>, config: Arc<dyn ConfigStore>) -> Self {
+    pub fn new(secrets: Arc<dyn SecretVault>, config: Arc<dyn ConfigStore>, http: Arc<dyn HttpClient>) -> Self {
         let endpoints = vec![
             Endpoint {
                 name: "openrouter".into(),
@@ -104,6 +111,7 @@ impl Gateway {
         Self {
             secrets,
             config,
+            http,
             endpoints: Arc::new(endpoints),
             catalog: Arc::new(RwLock::new(None)),
             windows: Arc::new(Mutex::new(HashMap::new())),
@@ -124,23 +132,31 @@ impl Gateway {
         Duration::from_secs(secs)
     }
 
-    /// The window a running llama.cpp server was started with. Its model list
-    /// carries no sizes, but `/props` says it, and it is the size in use, not the
-    /// one the model was trained for.
-    fn llamacpp_window(&self, endpoint: &Endpoint) -> u64 {
-        if let Some((at, n)) = self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&endpoint.name)
-            && at.elapsed() < CACHE_TTL
-        {
-            return *n;
+    /// The window a llama.cpp server was started with, as last fetched. No IO:
+    /// [`Gateway::refresh_window`] fetches it on the async paths.
+    fn cached_window(&self, endpoint: &Endpoint) -> u64 {
+        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&endpoint.name).map_or(0, |(_, n)| *n)
+    }
+
+    /// Asks a llama.cpp server for its window once the last answer is old. Its
+    /// model list carries no sizes, but `/props` says it, and it is the size in
+    /// use, not the one the model was trained for. A failure is remembered as 0
+    /// for the same time, so a dead server is not asked on every call.
+    async fn refresh_window(&self, endpoint: &Endpoint) {
+        let fresh = self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&endpoint.name)
+            .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL);
+        if fresh {
+            return;
         }
         let root = endpoint.base_url.trim_end_matches('/').trim_end_matches("/v1");
-        let n = self.agent(CONNECT_TIMEOUT).ok()
-            .and_then(|agent| agent.get(&format!("{root}/props")).call().ok())
-            .and_then(|mut r| r.body_mut().read_to_string().ok())
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-            .map_or(0, |props| props_window(&props));
-        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(endpoint.name.clone(), (Instant::now(), n));
-        n
+        let n = match self.get_body(&format!("{root}/props"), "", CONNECT_TIMEOUT).await {
+            Ok(body) => serde_json::from_slice::<Value>(&body).map_or(0, |props| props_window(&props)),
+            Err(_) => 0,
+        };
+        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(endpoint.name.clone(), (Instant::now(), n));
     }
 
     fn key(&self, provider: &str) -> Result<String> {
@@ -167,12 +183,19 @@ impl Gateway {
         self.endpoint("openrouter")
     }
 
-    fn agent(&self, timeout: Duration) -> Result<ureq::Agent> {
-        Ok(ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(timeout))
-                .build(),
-        ))
+    /// A GET that must answer 2xx; the body is read whole.
+    async fn get_body(&self, url: &str, key: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let response = self.http.send(HttpRequest {
+            method: HttpMethod::Get,
+            url: url.into(),
+            headers: auth_headers(key),
+            body: Vec::new(),
+            timeout: Some(timeout),
+        }).await?;
+        if let Some(err) = status_error(response.status) {
+            return Err(err);
+        }
+        read_body(response).await
     }
 }
 
@@ -191,11 +214,13 @@ impl Gateway {
         }).collect()
     }
 
-    fn catalog(&self) -> Result<Vec<ModelInfo>> {
-        if let Some((at, cached)) = self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
-            && at.elapsed() < CACHE_TTL
-        {
-            return Ok(cached.clone());
+    async fn catalog(&self) -> Result<Vec<ModelInfo>> {
+        let fresh = {
+            let cache = self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.as_ref().filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, list)| list.clone())
+        };
+        if let Some(list) = fresh {
+            return Ok(list);
         }
         let mut out = Vec::new();
         let mut last_error = None;
@@ -205,29 +230,28 @@ impl Gateway {
                 Err(Error::AuthRequired { .. }) => continue,
                 Err(e) => return Err(e),
             };
+            if endpoint.name == "llamacpp" {
+                self.refresh_window(endpoint).await;
+            }
             let url = format!("{}/models", endpoint.base_url);
-            let response = authorized(self.agent(CONNECT_TIMEOUT)?.get(&url), &key).call();
-            match response {
-                Ok(mut r) => match r.body_mut().read_to_string() {
-                    Ok(body) => {
-                        if let Ok(list) = serde_json::from_str::<ModelsResponse>(&body) {
-                            for m in list.data {
-                                let id = if endpoint.name == "openrouter" {
-                                    m.id.clone()
-                                } else {
-                                    format!("{}/{}", endpoint.name, m.id)
-                                };
-                                out.push(ModelInfo {
-                                    id,
-                                    provider: endpoint.name.clone(),
-                                    context_limit: m.context_window.unwrap_or(0),
-                                });
-                            }
+            match self.get_body(&url, &key, CONNECT_TIMEOUT).await {
+                Ok(body) => {
+                    if let Ok(list) = serde_json::from_slice::<ModelsResponse>(&body) {
+                        for m in list.data {
+                            let id = if endpoint.name == "openrouter" {
+                                m.id.clone()
+                            } else {
+                                format!("{}/{}", endpoint.name, m.id)
+                            };
+                            out.push(ModelInfo {
+                                id,
+                                provider: endpoint.name.clone(),
+                                context_limit: m.context_window.unwrap_or(0),
+                            });
                         }
                     }
-                    Err(e) => last_error = Some(Error::Unavailable(e.to_string())),
-                },
-                Err(e) => last_error = Some(http_error(e)),
+                }
+                Err(e) => last_error = Some(e),
             }
         }
         if out.is_empty() {
@@ -237,13 +261,18 @@ impl Gateway {
         Ok(out)
     }
 
-    fn connect_now(&self, provider: &str, key: &str) -> Result<()> {
+    async fn connect_now(&self, provider: &str, key: &str) -> Result<()> {
         let endpoint = self.endpoint(provider)?.clone();
         let url = format!("{}/models", endpoint.base_url);
-        let response = authorized(self.agent(CONNECT_TIMEOUT)?.get(&url), key).call();
-        if let Err(e) = response {
-            let err = http_error(e);
-            if matches!(err, Error::AuthRequired { .. }) {
+        let response = self.http.send(HttpRequest {
+            method: HttpMethod::Get,
+            url,
+            headers: auth_headers(key),
+            body: Vec::new(),
+            timeout: Some(CONNECT_TIMEOUT),
+        }).await?;
+        if let Some(err) = status_error(response.status) {
+            if let Error::AuthRequired { .. } = err {
                 return Err(Error::AuthRequired { provider: provider.into() });
             }
             return Err(err);
@@ -254,17 +283,14 @@ impl Gateway {
         Ok(())
     }
 
-    /// Sends one chat request and checks its status. Runs on the blocking pool:
-    /// the reply's body is then read line by line by the caller, as the
-    /// provider sends it, so the runner (and the screen) get each token when it
-    /// is generated.
-    fn open_stream(
-        &self,
-        model: &str,
-        messages: &[SessionMessage],
-        tools: &[Value],
-    ) -> Result<Box<dyn Iterator<Item = Result<Chunk>> + Send>> {
+    /// Sends one chat request and checks its status. The reply's body is then
+    /// read as the provider sends it, so the runner (and the screen) get each
+    /// token when it is generated.
+    async fn open_stream(&self, model: &str, messages: &[SessionMessage], tools: &[Value]) -> Result<ChunkStream> {
         let endpoint = self.resolve_provider(model)?.clone();
+        if endpoint.name == "llamacpp" {
+            self.refresh_window(&endpoint).await;
+        }
         let key = self.key(&endpoint.name)?;
         // OpenRouter ids keep their vendor prefix; a direct provider drops it.
         let wire_model = if endpoint.name == "openrouter" {
@@ -287,21 +313,21 @@ impl Gateway {
         };
         let url = format!("{}/chat/completions", endpoint.base_url);
         let idle = self.stream_idle_limit();
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(STREAM_CEILING))
-                // The wait for the reply to start is the silence that is given up on.
-                .timeout_recv_response(Some(idle))
-                .build(),
-        );
-        let response = authorized(agent.post(&url), &key)
-            .header("Content-Type", "application/json")
-            .send_json(&body)
-            .map_err(|e| open_error(e, idle))?;
-        Ok(Box::new(SseStream::new(
-            std::io::BufReader::new(response.into_body().into_reader()),
-            endpoint.dialect,
-        )))
+        let mut headers = auth_headers(&key);
+        headers.push(("Content-Type".into(), "application/json".into()));
+        let payload = serde_json::to_vec(&body).map_err(|e| Error::Internal(e.to_string()))?;
+        // The wait for the reply to start is the silence that is given up on.
+        let response = self.http.send(HttpRequest {
+            method: HttpMethod::Post,
+            url,
+            headers,
+            body: payload,
+            timeout: Some(idle),
+        }).await.map_err(|e| open_error(e, idle))?;
+        if let Some(err) = status_error(response.status) {
+            return Err(err);
+        }
+        Ok(Box::pin(Replies::new(response.body, endpoint.dialect, idle)))
     }
 }
 
@@ -310,31 +336,33 @@ impl ModelGateway for Gateway {
 
     fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> {
         let gateway = self.clone();
-        Box::pin(async move { blocking::unblock(move || gateway.provider_list()).await })
+        Box::pin(async move { gateway.provider_list() })
     }
 
     fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> {
         let gateway = self.clone();
-        Box::pin(async move { blocking::unblock(move || gateway.catalog()).await })
+        Box::pin(async move { gateway.catalog().await })
     }
 
     fn connect<'a>(&'a self, provider: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>> {
         let gateway = self.clone();
-        let (provider, key) = (provider.to_owned(), key.to_owned());
-        Box::pin(async move { blocking::unblock(move || gateway.connect_now(&provider, &key)).await })
+        Box::pin(async move { gateway.connect_now(provider, key).await })
     }
 
     fn default_model(&self) -> Option<String> {
         self.config.get(DEFAULT_MODEL_KEY).ok().flatten()
     }
 
+    /// Only what earlier calls learned: the llama.cpp window, or the catalog's
+    /// entry. `models()` and `stream()` fetch them.
     fn context_limit(&self, model: &str) -> u64 {
         let Ok(endpoint) = self.resolve_provider(model) else { return 0 };
         if endpoint.name == "llamacpp" {
-            return self.llamacpp_window(endpoint);
+            return self.cached_window(endpoint);
         }
-        self.catalog().ok()
-            .and_then(|list| list.into_iter().find(|m| m.id == model))
+        self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, list)| list.iter().find(|m| m.id == model))
             .map_or(0, |m| m.context_limit)
     }
 
@@ -346,10 +374,150 @@ impl ModelGateway for Gateway {
     ) -> BoxFuture<'a, Result<ChunkStream>> {
         let gateway = self.clone();
         let (model, messages, tools) = (model.to_owned(), messages.to_vec(), tools.to_vec());
-        Box::pin(async move {
-            let replies = blocking::unblock(move || gateway.open_stream(&model, &messages, &tools)).await?;
-            Ok(Box::pin(blocking::Unblock::new(replies)) as ChunkStream)
-        })
+        Box::pin(async move { gateway.open_stream(&model, &messages, &tools).await })
+    }
+}
+
+/// Bearer key header, or nothing at all for a keyless local server.
+fn auth_headers(key: &str) -> Vec<(String, String)> {
+    if key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("Authorization".into(), format!("Bearer {key}"))]
+    }
+}
+
+/// The error a status code stands for; `None` for 2xx.
+fn status_error(status: u16) -> Option<Error> {
+    match status {
+        200..=299 => None,
+        401 | 403 => Some(Error::AuthRequired { provider: "provider".into() }),
+        429 => Some(Error::RateLimited { provider: "provider".into(), retry_after: None }),
+        400..=499 => Some(Error::InvalidInput(format!("provider rejected request ({status})"))),
+        _ => Some(Error::Unavailable(format!("provider answered with status {status}"))),
+    }
+}
+
+async fn read_body(response: HttpResponse) -> Result<Vec<u8>> {
+    let mut body = response.body;
+    let mut out = Vec::new();
+    while let Some(part) = body.next().await {
+        out.extend(part?);
+    }
+    Ok(out)
+}
+
+/// A request that failed before its reply started. Silence past the idle limit
+/// is named as such, with the setting that controls it.
+fn open_error(error: Error, idle: Duration) -> Error {
+    if let Error::Timeout { .. } = error {
+        return Error::Unavailable(format!(
+            "no answer from the model for {} s (setting {STREAM_IDLE_KEY})",
+            idle.as_secs()
+        ));
+    }
+    error
+}
+
+/// The live reply as chunks. A piece of the body is read only when the chunks
+/// it carries are asked for, and a line split across pieces waits for its end.
+/// Silence between pieces past the idle limit ends the reply with an error that
+/// names the setting; so does a reply that runs past the ceiling. Dropping it
+/// drops the body, which cancels the request.
+struct Replies {
+    body: BoxStream<'static, Result<Vec<u8>>>,
+    /// Bytes of a line not yet complete.
+    line: Vec<u8>,
+    parser: SseParser,
+    ready: VecDeque<Result<Chunk>>,
+    ended: bool,
+    idle: Duration,
+    silence: futures_timer::Delay,
+    started: Instant,
+}
+
+impl Replies {
+    fn new(body: BoxStream<'static, Result<Vec<u8>>>, dialect: Dialect, idle: Duration) -> Self {
+        Self {
+            body,
+            line: Vec::new(),
+            parser: SseParser::new(dialect),
+            ready: VecDeque::new(),
+            ended: false,
+            idle,
+            silence: futures_timer::Delay::new(idle),
+            started: Instant::now(),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        self.line.extend_from_slice(bytes);
+        while let Some(end) = self.line.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.line.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&raw);
+            let chunks = self.parser.line(text.trim_end_matches(['\r', '\n']));
+            self.ready.extend(chunks);
+        }
+    }
+}
+
+impl futures_core::Stream for Replies {
+    type Item = Result<Chunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(chunk) = this.ready.pop_front() {
+                return Poll::Ready(Some(chunk));
+            }
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            if this.started.elapsed() > STREAM_CEILING {
+                this.ended = true;
+                this.ready.push_back(Err(Error::Unavailable(format!(
+                    "the reply ran past {} s",
+                    STREAM_CEILING.as_secs()
+                ))));
+                continue;
+            }
+            match this.body.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    this.silence = futures_timer::Delay::new(this.idle);
+                    this.feed(&bytes);
+                    // `[DONE]` ends the reply: nothing after it is read.
+                    if this.parser.done {
+                        this.ended = true;
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.ended = true;
+                    this.ready.push_back(Err(Error::Unavailable(format!("stream interrupted: {e}"))));
+                }
+                Poll::Ready(None) => {
+                    this.ended = true;
+                    if !this.line.is_empty() {
+                        let raw = std::mem::take(&mut this.line);
+                        let text = String::from_utf8_lossy(&raw);
+                        let chunks = this.parser.line(text.trim_end_matches(['\r', '\n']));
+                        this.ready.extend(chunks);
+                    }
+                    let tail = this.parser.finish();
+                    this.ready.extend(tail);
+                }
+                Poll::Pending => {
+                    if Pin::new(&mut this.silence).poll(cx).is_ready() {
+                        this.ended = true;
+                        this.ready.push_back(Err(Error::Unavailable(format!(
+                            "no data from the model for {} s (setting {STREAM_IDLE_KEY})",
+                            this.idle.as_secs()
+                        ))));
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
     }
 }
 
@@ -399,15 +567,6 @@ fn openai_body(model: &str, messages: &[SessionMessage], tools: &[Value]) -> Val
         body["tools"] = tools.iter().map(|t| json!({"type": "function", "function": t})).collect();
     }
     body
-}
-
-/// Adds the bearer key, or nothing at all for a keyless local server.
-fn authorized<B>(request: ureq::RequestBuilder<B>, key: &str) -> ureq::RequestBuilder<B> {
-    if key.is_empty() {
-        request
-    } else {
-        request.header("Authorization", &format!("Bearer {key}"))
-    }
 }
 
 fn role_name(role: protocol::Role) -> &'static str {
@@ -606,51 +765,6 @@ fn parse_sse(raw: &str, dialect: Dialect) -> Vec<Result<Chunk>> {
     out
 }
 
-/// The live body as an iterator of chunks: each `next` reads only as far as
-/// the next line that carries one.
-struct SseStream<R> {
-    reader: R,
-    parser: SseParser,
-    ready: std::collections::VecDeque<Result<Chunk>>,
-    ended: bool,
-}
-
-impl<R: std::io::BufRead> SseStream<R> {
-    fn new(reader: R, dialect: Dialect) -> Self {
-        Self { reader, parser: SseParser::new(dialect), ready: Default::default(), ended: false }
-    }
-}
-
-impl<R: std::io::BufRead> Iterator for SseStream<R> {
-    type Item = Result<Chunk>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(chunk) = self.ready.pop_front() {
-                return Some(chunk);
-            }
-            if self.ended {
-                return None;
-            }
-            let mut line = String::new();
-            match self.reader.read_line(&mut line) {
-                Ok(0) => {
-                    self.ended = true;
-                    self.ready.extend(self.parser.finish());
-                }
-                Ok(_) => {
-                    self.ready.extend(self.parser.line(line.trim_end_matches(['\r', '\n'])));
-                    self.ended = self.parser.done;
-                }
-                Err(e) => {
-                    self.ended = true;
-                    self.ready.push_back(Err(Error::Unavailable(format!("stream interrupted: {e}"))));
-                }
-            }
-        }
-    }
-}
-
 fn map_provider_error(value: &Value) -> Error {
     let message = value["error"]["message"].as_str()
         .or_else(|| value["message"].as_str())
@@ -663,30 +777,6 @@ fn map_provider_error(value: &Value) -> Error {
     } else {
         Error::Unavailable(message.into())
     }
-}
-
-/// A request that failed before its reply started. Silence past the idle limit
-/// is named as such, with the setting that controls it.
-fn open_error(error: ureq::Error, idle: Duration) -> Error {
-    if matches!(error, ureq::Error::Timeout(ureq::Timeout::RecvResponse)) {
-        return Error::Unavailable(format!(
-            "no answer from the model for {} s (setting {STREAM_IDLE_KEY})",
-            idle.as_secs()
-        ));
-    }
-    http_error(error)
-}
-
-fn http_error(error: ureq::Error) -> Error {
-    if let ureq::Error::StatusCode(code) = &error {
-        match *code {
-            401 | 403 => return Error::AuthRequired { provider: "provider".into() },
-            429 => return Error::RateLimited { provider: "provider".into(), retry_after: None },
-            400..=499 => return Error::InvalidInput(format!("provider rejected request ({code})")),
-            _ => {}
-        }
-    }
-    Error::Unavailable(error.to_string())
 }
 
 /// `/model <ref>` — validates against the live catalog and persists the choice.
@@ -807,8 +897,14 @@ impl FunctionPlugin for GatewayPlugin {
             .downcast_ref::<Arc<dyn ConfigStore>>()
             .cloned()
             .ok_or_else(|| Error::InvalidInput("config dependency has wrong type".into()))?;
+        let transport = ctx.get(sdk::HTTP_CLIENT)
+            .ok_or_else(|| Error::Unavailable("gateway needs HttpClient injection".into()))?;
+        let http: Arc<dyn HttpClient> = transport
+            .downcast_ref::<Arc<dyn HttpClient>>()
+            .cloned()
+            .ok_or_else(|| Error::InvalidInput("http dependency has wrong type".into()))?;
 
-        let gateway = Gateway::new(secrets, config);
+        let gateway = Gateway::new(secrets, config, http);
         let mut d = Disposer::default();
         d.push(ctx.effect(Contribution::Gateway {
             gateway: Box::new(gateway.clone()),
@@ -827,7 +923,7 @@ impl FunctionPlugin for GatewayPlugin {
 mod tests {
     use super::*;
     use futures_lite::future::block_on;
-    use futures_lite::StreamExt;
+    use std::sync::PoisonError;
 
     #[test]
     fn parses_split_openai_tool_arguments_and_content() {
@@ -866,86 +962,102 @@ mod tests {
         assert_eq!(props_window(&json!({})), 0, "a server that does not say has no window");
     }
 
-    #[test]
-    fn a_local_servers_window_is_read_from_its_props_once() {
-        // A one-shot HTTP server standing in for llama-server.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let served = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0u8; 1024];
-            let n = socket.read(&mut request).unwrap();
-            let body = r#"{"default_generation_settings":{"n_ctx":16384}}"#;
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            String::from_utf8_lossy(&request[..n]).to_string()
-        });
-        let config = Mem::default();
-        ConfigStore::set(&config, LLAMACPP_URL_KEY, &format!("http://127.0.0.1:{port}/v1")).unwrap();
-        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config));
+    /// Answers each request with what `route` says; records the requests.
+    type Route = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse> + Send + Sync>;
 
-        assert_eq!(gw.context_limit("llamacpp/anything"), 16384);
-        // Asked again, it answers from memory: the server accepted one connection.
-        assert_eq!(gw.context_limit("llamacpp/anything"), 16384);
-        assert!(served.join().unwrap().starts_with("GET /props"), "the root, not /v1/props");
+    struct Fake {
+        route: Route,
+        seen: Mutex<Vec<HttpRequest>>,
     }
 
-    #[test]
-    fn the_silence_limit_is_a_setting_with_a_default() {
-        let config = Mem::default();
-        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config));
-        assert_eq!(gw.stream_idle_limit(), Duration::from_secs(STREAM_IDLE_SECS));
-        let config = Mem::default();
-        ConfigStore::set(&config, STREAM_IDLE_KEY, "1800").unwrap();
-        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config));
-        assert_eq!(gw.stream_idle_limit(), Duration::from_secs(1800));
-        let config = Mem::default();
-        ConfigStore::set(&config, STREAM_IDLE_KEY, "soon").unwrap();
-        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config));
-        assert_eq!(gw.stream_idle_limit(), Duration::from_secs(STREAM_IDLE_SECS), "a bad value falls back");
+    impl HttpClient for Fake {
+        fn send(&self, request: HttpRequest) -> BoxFuture<'static, Result<HttpResponse>> {
+            let answer = (self.route)(&request);
+            self.seen.lock().unwrap_or_else(PoisonError::into_inner).push(request);
+            Box::pin(async move { answer })
+        }
     }
 
-    /// A one-shot HTTP server standing in for a local model server: it reads the
-    /// request, waits `hold`, then writes `reply` (nothing when empty) and closes.
-    fn serve(reply: &'static str, hold: Duration) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let Ok((mut socket, _)) = listener.accept() else { return };
-            socket.set_read_timeout(Some(Duration::from_millis(200))).ok();
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = socket.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
+    fn fake(route: impl Fn(&HttpRequest) -> Result<HttpResponse> + Send + Sync + 'static) -> Arc<Fake> {
+        Arc::new(Fake { route: Box::new(route), seen: Mutex::new(Vec::new()) })
+    }
+
+    /// Answers the first request only. A llama.cpp server's `/props` is asked
+    /// on the way and is refused here, so it does not take that answer.
+    fn once(answer: Result<HttpResponse>) -> Arc<Fake> {
+        let slot = Mutex::new(Some(answer));
+        fake(move |req| {
+            if req.url.ends_with("/props") {
+                return Err(Error::Unavailable("no props".into()));
             }
-            std::thread::sleep(hold);
-            socket.write_all(reply.as_bytes()).ok();
-        });
-        format!("http://127.0.0.1:{port}/v1")
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+                .unwrap_or_else(|| Err(Error::Unavailable("spent".into())))
+        })
     }
 
-    fn gateway_at(url: &str, idle_secs: Option<&str>) -> Gateway {
+    fn offline() -> Arc<Fake> {
+        fake(|_| Err(Error::Unavailable("offline".into())))
+    }
+
+    fn reply(status: u16, pieces: &[&str]) -> Result<HttpResponse> {
+        let parts: Vec<Result<Vec<u8>>> = pieces.iter().map(|p| Ok(p.as_bytes().to_vec())).collect();
+        Ok(HttpResponse { status, headers: Vec::new(), body: Box::pin(futures_lite::stream::iter(parts)) })
+    }
+
+    fn gateway_at(url: &str, idle_secs: Option<&str>, http: Arc<Fake>) -> Gateway {
         let config = Mem::default();
         ConfigStore::set(&config, LLAMACPP_URL_KEY, url).unwrap();
         if let Some(secs) = idle_secs {
             ConfigStore::set(&config, STREAM_IDLE_KEY, secs).unwrap();
         }
-        Gateway::new(Arc::new(Mem::default()), Arc::new(config))
+        Gateway::new(Arc::new(Mem::default()), Arc::new(config), http)
+    }
+
+    fn drain(stream: ChunkStream) -> Vec<Result<Chunk>> {
+        block_on(async move {
+            let mut stream = stream;
+            let mut out = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                out.push(chunk);
+            }
+            out
+        })
+    }
+
+    fn token(text: &str) -> Vec<u8> {
+        format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n").into_bytes()
+    }
+
+    #[test]
+    fn a_local_servers_window_is_read_from_its_props_once() {
+        let fake = fake(|req| {
+            if req.url.ends_with("/props") {
+                reply(200, &[r#"{"default_generation_settings":{"n_ctx":16384}}"#])
+            } else {
+                reply(200, &[r#"{"data":[{"id":"m1"}]}"#])
+            }
+        });
+        let gw = gateway_at("http://llama.test/v1", None, fake.clone());
+        assert_eq!(gw.context_limit("llamacpp/m1"), 0, "nothing fetched yet, and no IO to find out");
+        block_on(gw.models()).unwrap();
+        assert_eq!(gw.context_limit("llamacpp/m1"), 16384);
+        // The catalog is fresh: asking again sends no request and keeps the window.
+        block_on(gw.models()).unwrap();
+        assert_eq!(gw.context_limit("llamacpp/m1"), 16384);
+        let seen = fake.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let props: Vec<&str> = seen.iter().map(|r| r.url.as_str()).filter(|u| u.contains("props")).collect();
+        assert_eq!(props, ["http://llama.test/props"], "the root, not /v1/props, asked once");
     }
 
     #[test]
     fn a_refused_request_is_the_error_of_the_call() {
-        let url = serve("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Duration::ZERO);
-        let gw = gateway_at(&url, None);
+        let gw = gateway_at("http://llama.test/v1", None, once(reply(401, &[])));
         assert!(matches!(block_on(gw.stream("llamacpp/x", &[], &[])), Err(Error::AuthRequired { .. })));
     }
 
     #[test]
     fn a_reply_silent_past_the_limit_is_an_error_naming_the_setting() {
-        let url = serve("", Duration::from_secs(3));
-        let gw = gateway_at(&url, Some("1"));
+        let gw = gateway_at("http://llama.test/v1", Some("1"), once(Err(Error::Timeout { limit_ms: 1000 })));
         assert!(matches!(
             block_on(gw.stream("llamacpp/x", &[], &[])),
             Err(Error::Unavailable(why)) if why.contains(STREAM_IDLE_KEY)
@@ -954,22 +1066,105 @@ mod tests {
 
     #[test]
     fn a_streamed_reply_reaches_the_caller_as_chunks() {
-        let url = serve(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-             data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
-             data: [DONE]\n\n",
-            Duration::ZERO,
-        );
-        let gw = gateway_at(&url, None);
+        let gw = gateway_at("http://llama.test/v1", None, once(reply(200, &[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ])));
+        let stream = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
+        assert_eq!(drain(stream), [Ok(Chunk::TextDelta("hi".into())), Ok(Chunk::Done)]);
+    }
+
+    #[test]
+    fn a_reply_split_across_pieces_is_joined_into_its_lines() {
+        let gw = gateway_at("http://llama.test/v1", None, once(reply(200, &[
+            "data: {\"choices\":[{\"delta\":{\"con",
+            "tent\":\"hi\"}}]}\n\ndata: [DO",
+            "NE]\n",
+        ])));
+        let stream = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
+        assert_eq!(drain(stream), [Ok(Chunk::TextDelta("hi".into())), Ok(Chunk::Done)]);
+    }
+
+    #[test]
+    fn each_token_reaches_the_caller_while_the_body_is_still_arriving() {
+        let (tx, rx) = async_channel::unbounded::<Result<Vec<u8>>>();
+        let body: BoxStream<'static, Result<Vec<u8>>> = Box::pin(rx);
+        let gw = gateway_at("http://llama.test/v1", None, once(Ok(HttpResponse { status: 200, headers: Vec::new(), body })));
         let mut stream = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
-        let chunks = block_on(async {
-            let mut out = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                out.push(chunk);
+        // The sender stays open: each token must come out before the next is sent.
+        tx.try_send(Ok(token("Hel"))).unwrap();
+        assert!(matches!(block_on(stream.next()), Some(Ok(Chunk::TextDelta(t))) if t == "Hel"));
+        tx.try_send(Ok(token("lo"))).unwrap();
+        assert!(matches!(block_on(stream.next()), Some(Ok(Chunk::TextDelta(t))) if t == "lo"));
+        tx.try_send(Ok(b"data: [DONE]\n\n".to_vec())).unwrap();
+        assert!(matches!(block_on(stream.next()), Some(Ok(Chunk::Done))));
+        assert!(block_on(stream.next()).is_none(), "nothing after Done");
+    }
+
+    #[test]
+    fn a_body_that_ends_without_done_still_ends_and_a_broken_one_says_so() {
+        let (tx, rx) = async_channel::unbounded::<Result<Vec<u8>>>();
+        let gw = gateway_at("http://llama.test/v1", None, once(Ok(HttpResponse {
+            status: 200, headers: Vec::new(), body: Box::pin(rx),
+        })));
+        let stream = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
+        tx.try_send(Ok(token("hi"))).unwrap();
+        drop(tx);
+        let rest = drain(stream);
+        assert!(matches!(rest.as_slice(), [Ok(Chunk::TextDelta(_)), Ok(Chunk::Done)]), "{rest:?}");
+
+        let (tx, rx) = async_channel::unbounded::<Result<Vec<u8>>>();
+        let gw = gateway_at("http://llama.test/v1", None, once(Ok(HttpResponse {
+            status: 200, headers: Vec::new(), body: Box::pin(rx),
+        })));
+        let mut broken = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
+        tx.try_send(Ok(token("half"))).unwrap();
+        assert!(matches!(block_on(broken.next()), Some(Ok(Chunk::TextDelta(_)))));
+        tx.try_send(Err(Error::Unavailable("boom".into()))).unwrap();
+        assert!(matches!(block_on(broken.next()), Some(Err(Error::Unavailable(m))) if m.starts_with("stream interrupted")));
+        assert!(block_on(broken.next()).is_none());
+    }
+
+    #[test]
+    fn a_silent_body_past_the_idle_limit_is_an_error_naming_the_setting() {
+        let body: BoxStream<'static, Result<Vec<u8>>> = Box::pin(futures_lite::stream::pending());
+        let gw = gateway_at("http://llama.test/v1", Some("1"), once(Ok(HttpResponse { status: 200, headers: Vec::new(), body })));
+        let mut stream = block_on(gw.stream("llamacpp/x", &[], &[])).unwrap();
+        assert!(matches!(
+            block_on(stream.next()),
+            Some(Err(Error::Unavailable(why))) if why.contains(STREAM_IDLE_KEY)
+        ));
+    }
+
+    #[test]
+    fn a_catalog_asks_each_provider_with_its_key() {
+        let secrets = Mem::default();
+        SecretVault::set(&secrets, "gateway.key.openrouter", "sk-test").unwrap();
+        let fake = fake(|req| {
+            if req.url.starts_with("https://openrouter.ai/") {
+                reply(200, &[r#"{"data":[{"id":"x/y"}]}"#])
+            } else {
+                Err(Error::Unavailable("offline".into()))
             }
-            out
         });
-        assert_eq!(chunks, [Ok(Chunk::TextDelta("hi".into())), Ok(Chunk::Done)]);
+        let gw = Gateway::new(Arc::new(secrets), Arc::new(Mem::default()), fake.clone());
+        let ids: Vec<String> = block_on(gw.models()).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["x/y"]);
+        let seen = fake.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let hosted = seen.iter().find(|r| r.url == "https://openrouter.ai/api/v1/models").unwrap();
+        assert_eq!(hosted.headers, [("Authorization".to_string(), "Bearer sk-test".to_string())]);
+        assert!(seen.iter().all(|r| !r.url.contains("openai.com")), "no key, no request");
+    }
+
+    #[test]
+    fn a_refused_connect_stores_no_key() {
+        let secrets = Arc::new(Mem::default());
+        let gw = Gateway::new(secrets.clone(), Arc::new(Mem::default()), once(reply(401, &[])));
+        assert!(matches!(
+            block_on(gw.connect("openai", "sk-bad")),
+            Err(Error::AuthRequired { provider }) if provider == "openai"
+        ));
+        assert_eq!(SecretVault::get(secrets.as_ref(), "gateway.key.openai").unwrap(), None);
     }
 
     #[test]
@@ -992,72 +1187,6 @@ mod tests {
         assert_eq!(body["messages"][2], json!({"role": "tool", "content": "a.txt", "tool_call_id": "call_a"}));
         assert!(body["messages"][0].get("tool_calls").is_none());
         assert!(openai_body("m", &messages, &[]).get("tools").is_none(), "no empty tools array");
-    }
-
-    /// A body that arrives in pieces, as a socket delivers it. A read that
-    /// waits too long fails, so a reader that wants the whole body first fails
-    /// the test instead of hanging it.
-    struct Arriving {
-        pieces: std::sync::mpsc::Receiver<Vec<u8>>,
-        current: Vec<u8>,
-        at: usize,
-    }
-    impl std::io::Read for Arriving {
-        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-            if self.at == self.current.len() {
-                match self.pieces.recv_timeout(Duration::from_secs(2)) {
-                    Ok(piece) => { self.current = piece; self.at = 0; }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no more data yet"));
-                    }
-                }
-            }
-            let n = out.len().min(self.current.len() - self.at);
-            out[..n].copy_from_slice(&self.current[self.at..self.at + n]);
-            self.at += n;
-            Ok(n)
-        }
-    }
-
-    fn arriving() -> (std::sync::mpsc::Sender<Vec<u8>>, SseStream<std::io::BufReader<Arriving>>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let body = Arriving { pieces: rx, current: Vec::new(), at: 0 };
-        (tx, SseStream::new(std::io::BufReader::new(body), Dialect::OpenAi))
-    }
-
-    fn token(text: &str) -> Vec<u8> {
-        format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n").into_bytes()
-    }
-
-    #[test]
-    fn each_token_reaches_the_caller_while_the_body_is_still_arriving() {
-        let (tx, mut stream) = arriving();
-        tx.send(token("Hel")).unwrap();
-        // "lo" has not been sent yet: only a lazy reader can answer now.
-        assert!(matches!(stream.next(), Some(Ok(Chunk::TextDelta(t))) if t == "Hel"));
-        tx.send(token("lo")).unwrap();
-        assert!(matches!(stream.next(), Some(Ok(Chunk::TextDelta(t))) if t == "lo"));
-        tx.send(b"data: [DONE]\n\n".to_vec()).unwrap();
-        assert!(matches!(stream.next(), Some(Ok(Chunk::Done))));
-        assert!(stream.next().is_none(), "nothing after Done");
-    }
-
-    #[test]
-    fn a_body_that_ends_without_done_still_ends_and_a_broken_one_says_so() {
-        let (tx, mut stream) = arriving();
-        tx.send(token("hi")).unwrap();
-        drop(tx);
-        let rest: Vec<_> = stream.by_ref().collect();
-        assert!(matches!(rest.as_slice(), [Ok(Chunk::TextDelta(_)), Ok(Chunk::Done)]), "{rest:?}");
-
-        let (tx, mut broken) = arriving();
-        tx.send(token("half")).unwrap();
-        assert!(matches!(broken.next(), Some(Ok(Chunk::TextDelta(_)))));
-        // The sender stays alive but silent: the read fails.
-        assert!(matches!(broken.next(), Some(Err(Error::Unavailable(m))) if m.starts_with("stream interrupted")));
-        assert!(broken.next().is_none());
-        drop(tx);
     }
 
     /// Feed content deltas through the parser; text and thinking, each joined.
@@ -1103,21 +1232,9 @@ mod tests {
         assert!(thinking.is_empty());
     }
 
-    /// Secrets and config in memory.
-    #[derive(Default)]
-    struct Mem(Mutex<HashMap<String, String>>);
-    impl SecretVault for Mem {
-        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
-        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
-    }
-    impl ConfigStore for Mem {
-        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
-        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
-    }
-
     #[test]
     fn a_local_llama_cpp_server_needs_no_key_and_owns_its_ids() {
-        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(Mem::default()));
+        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(Mem::default()), offline());
         assert_eq!(gw.key("llamacpp").unwrap(), "", "keyless, so no Authorization header");
         assert!(matches!(gw.key("openrouter"), Err(Error::AuthRequired { .. })), "hosted ones still need a key");
         let local = block_on(gw.providers()).unwrap().into_iter().find(|p| p.id == "llamacpp").unwrap();
@@ -1130,30 +1247,34 @@ mod tests {
     fn the_local_server_address_comes_from_the_config() {
         let config = Mem::default();
         ConfigStore::set(&config, LLAMACPP_URL_KEY, "http://10.0.0.5:9000/v1").unwrap();
-        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config));
+        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config), offline());
         assert_eq!(gw.endpoint("llamacpp").unwrap().base_url, "http://10.0.0.5:9000/v1");
     }
 
     #[test]
-    fn https_transport_is_available() {
-        // A real TLS handshake must be attempted. A 401/403 from the provider
-        // is success for this assertion; "TLS required" means a broken build.
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder().timeout_global(Some(CONNECT_TIMEOUT)).build(),
-        );
-        let result = agent.get("https://openrouter.ai/api/v1/models")
-            .header("Authorization", "Bearer sk-invalid-probe")
-            .call();
-        match result {
-            Ok(_) => {}
-            Err(ureq::Error::StatusCode(code)) => assert!(
-                code == 401 || code == 403, "unexpected status {code}"
-            ),
-            Err(e) => {
-                let text = e.to_string();
-                assert!(!text.contains("TLS required"), "TLS missing: {text}");
-            }
-        }
+    fn the_silence_limit_is_a_setting_with_a_default() {
+        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(Mem::default()), offline());
+        assert_eq!(gw.stream_idle_limit(), Duration::from_secs(STREAM_IDLE_SECS));
+        let config = Mem::default();
+        ConfigStore::set(&config, STREAM_IDLE_KEY, "1800").unwrap();
+        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config), offline());
+        assert_eq!(gw.stream_idle_limit(), Duration::from_secs(1800));
+        let config = Mem::default();
+        ConfigStore::set(&config, STREAM_IDLE_KEY, "soon").unwrap();
+        let gw = Gateway::new(Arc::new(Mem::default()), Arc::new(config), offline());
+        assert_eq!(gw.stream_idle_limit(), Duration::from_secs(STREAM_IDLE_SECS), "a bad value falls back");
+    }
+
+    /// Secrets and config in memory.
+    #[derive(Default)]
+    struct Mem(Mutex<HashMap<String, String>>);
+    impl SecretVault for Mem {
+        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
+        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
+    }
+    impl ConfigStore for Mem {
+        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
+        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
     }
 
     #[test]

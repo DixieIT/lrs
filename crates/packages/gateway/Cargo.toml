@@ -6,16 +6,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-blocking = { workspace = true }
+futures-core = { workspace = true }
+futures-lite = { workspace = true }
+futures-timer = { workspace = true }
 protocol = { workspace = true }
 sdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-ureq = { workspace = true }
 
 [dev-dependencies]
-futures-lite = { workspace = true }
+async-channel = { workspace = true }
 
 [lints]
 workspace = true
