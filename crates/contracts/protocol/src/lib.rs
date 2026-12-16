@@ -114,7 +114,7 @@ pub enum Role {
 // Commands and widgets
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub name: String,
     pub description: String,
@@ -126,31 +126,18 @@ pub struct CommandSpec {
     pub owner: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandResult {
     pub text: String,
     pub session_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetRow {
     pub session_id: String,
     pub id: String,
     pub title: String,
     pub body: String,
-}
-
-// ---------------------------------------------------------------------------
-// Plugins
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PluginDescriptor {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub category: String,
-    pub enabled: bool,
 }
 
 #[cfg(test)]
@@ -189,6 +176,10 @@ pub struct Health {
     pub extensions: Vec<String>,
     #[serde(default)]
     pub skills: Vec<String>,
+    /// How tools are offered to the model: `ptc` (code mode) or `native`.
+    /// Empty when the backend does not say.
+    #[serde(default)]
+    pub executor: String,
 }
 
 /// One provider entry. Never carries a credential.
@@ -204,12 +195,6 @@ pub struct Provider {
     pub connected: bool,
     #[serde(default)]
     pub models: Vec<String>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderList {
-    #[serde(default)]
-    pub providers: Vec<Provider>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,20 +237,13 @@ pub struct RegistrySnapshot {
     pub error: Option<String>,
 }
 
+/// `POST /registry`: what a plugin or extension change reports back.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Message {
+pub struct RegistrySet {
     #[serde(default)]
-    pub role: String,
+    pub message: String,
     #[serde(default)]
-    pub content: serde_json::Value,
+    pub name: String,
     #[serde(default)]
-    pub tool_calls: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionMessages {
-    #[serde(default)]
-    pub session_id: String,
-    #[serde(default)]
-    pub messages: Vec<Message>,
+    pub state: String,
 }

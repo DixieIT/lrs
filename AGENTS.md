@@ -15,7 +15,7 @@ crates/
   core/*                foundational sdk packages (independent, no siblings)
   packages/*            optional sdk packages (gateway, runner-react, ...)
   support/*             technical crates (tool-schema): no domain, no workspace deps
-  frontends/lrs/        TUI + composition roots (HttpBackend / LocalBackend)
+  frontends/lrs/        TUI + composition root (LocalBackend, in-process runtime)
 ```
 
 ## Hard rules
@@ -48,8 +48,8 @@ crates/
     result is handled and says why (see `app::side::deliver`), not discarded.
 
 
-`--backend http|local` selects one. Default is `local`; both features are on
-by default. Never bypass `Backend` by calling `Client` directly from `App`.
+The TUI talks to the in-process runtime only, through `Backend`. It never
+calls the runtime directly from `App`.
 
 `--executor ptc|native` picks the tool executor of the local backend; the
 default is `ptc` (code mode). Tools only touch files inside the directory
@@ -73,8 +73,7 @@ file, it warns and copies in place; open a new shell to pick up the new binary.
 Verification before handing off:
 
 ```sh
-cargo check --workspace --all-targets          # default: local-runtime + legacy-http
-cargo check --workspace --all-targets --no-default-features --features lrs/legacy-http
+cargo check --workspace --all-targets          # default: local-runtime
 cargo test --workspace
 cargo xtask verify        # dependency edges + contracts.inspect snapshot
 ```

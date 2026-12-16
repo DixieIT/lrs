@@ -1,12 +1,11 @@
-//! In-process composition root. Instantiates the runtime, registers the
-//! chosen packages and translates runtime facts into TUI protocol structs.
+//! In-process composition root. Instantiates the runtime and registers the
+//! chosen packages; the TUI receives the runtime's own protocol types.
 
 use super::Backend;
-use lrs::protocol::{
-    CommandResult, CommandSpec, Health, ModelList, ModelSet, Provider, Registry, RegistrySet,
-    RegistryEntry, RunRequest, RunResponse, SessionMessages, SessionRow, WidgetRow,
+use protocol::{
+    CommandResult, CommandSpec, Event, Health, ModelList, ModelSet, Provider, RegistryEntry,
+    RegistrySet, RegistrySnapshot, RunRequest, RunResponse, SessionMessage, SessionRow, WidgetRow,
 };
-use lrs::protocol::Event;
 use anyhow::{anyhow, Context, Result};
 use runtime::{Runtime, RuntimeBuilder};
 use sdk::{ConfigStore, SecretVault, SessionStore};
@@ -126,7 +125,6 @@ impl LocalBackend {
 }
 
 impl Backend for LocalBackend {
-    fn base(&self) -> &str { "local" }
     fn health(&self) -> Option<Health> {
         let gw = self.gateway().ok()?;
         Some(Health {
@@ -141,18 +139,20 @@ impl Backend for LocalBackend {
     }
 
     fn start_run(&self, req: &RunRequest) -> Result<RunResponse> {
-        // A first prompt carries no session: create one, and hand its id back
-        // so the next prompt continues the same conversation.
-        let session_id = match req.session_id.as_deref().filter(|s| !s.is_empty()) {
-            Some(id) => id.to_string(),
-            None => self.sessions.create(&req.cwd).map_err(|e| anyhow!(e.to_string()))?.id,
+        if !req.images.is_empty() {
+            anyhow::bail!("the local runtime accepts text prompts only");
+        }
+        // An empty session id starts a new conversation, and the answer hands its
+        // id back so the next prompt continues the same one.
+        let session_id = if req.session_id.is_empty() {
+            self.sessions.create(&req.cwd).map_err(|e| anyhow!(e.to_string()))?.id
+        } else {
+            req.session_id.clone()
         };
-        let task = req.task.as_str()
-            .ok_or_else(|| anyhow!("the local runtime accepts text prompts only"))?;
         let id = self.runtime.jobs.start_run(
             &session_id,
             &req.cwd,
-            task,
+            &req.text,
             req.model.as_deref(),
             req.effort.as_deref(),
         )?;
@@ -198,33 +198,24 @@ impl Backend for LocalBackend {
     }
 
     fn widgets(&self, session: &str) -> Result<Vec<WidgetRow>> {
-        Ok(self.runtime.widgets.for_session(session).into_iter().map(|w| WidgetRow {
-            id: w.id,
-            markup: w.body,
-        }).collect())
+        Ok(self.runtime.widgets.for_session(session))
     }
 
     /// The TUI looks commands up by their slash form (`/model`), so every
     /// name is published with the slash.
     fn commands(&self) -> Result<Vec<CommandSpec>> {
-        Ok(self.runtime.commands.specs().into_iter().map(|c| CommandSpec {
-            name: format!("/{}", c.name),
-            desc: c.description,
-            sub: c.subcommands.into_iter().map(|s| (s.clone(), s)).collect(),
-        }).collect())
+        Ok(self.runtime.commands.specs().into_iter()
+            .map(|c| CommandSpec { name: format!("/{}", c.name), ..c })
+            .collect())
     }
 
     fn run_command(&self, name: &str, arg: &str, session: &str) -> Result<CommandResult> {
-        let r = self.runtime.commands.run_command(name.trim_start_matches('/'), arg, session, &self.project)
-            .map_err(|e| anyhow!(e.to_string()))?;
-        Ok(CommandResult {
-            output: r.text.lines().map(str::to_string).collect(),
-            unsupported: vec![], error: None, session_id: r.session_id.unwrap_or_default(), widgets: vec![],
-        })
+        self.runtime.commands.run_command(name.trim_start_matches('/'), arg, session, &self.project)
+            .map_err(|e| anyhow!(e.to_string()))
     }
 
-    fn registry(&self, _cwd: &str) -> Result<Registry> {
-        Ok(Registry {
+    fn registry(&self, _cwd: &str) -> Result<RegistrySnapshot> {
+        Ok(RegistrySnapshot {
             plugins: self.runtime.plugin_manifests().into_iter().map(|m| RegistryEntry {
                 name: m.name, path: String::new(), state: "active".into(), live: true,
             }).collect(),
@@ -237,33 +228,14 @@ impl Backend for LocalBackend {
         Ok(RegistrySet::default())
     }
 
-    fn reload(&self, cwd: &str) -> Result<Registry> { self.registry(cwd) }
+    fn reload(&self, cwd: &str) -> Result<RegistrySnapshot> { self.registry(cwd) }
 
     fn sessions(&self, dir: &str) -> Result<Vec<SessionRow>> {
-        Ok(self.sessions.list(Some(dir)).map_err(|e| anyhow!(e.to_string()))?
-            .into_iter()
-            .map(|r| SessionRow { id: r.id, title: r.title.unwrap_or_default(), message_count: r.message_count })
-            .collect())
+        self.sessions.list(Some(dir)).map_err(|e| anyhow!(e.to_string()))
     }
 
-    fn session(&self, id: &str) -> Result<SessionMessages> {
-        let messages = self.sessions.history(id).map_err(|e| anyhow!(e.to_string()))?;
-        Ok(SessionMessages {
-            session_id: id.into(),
-            messages: messages.into_iter().map(|m| lrs::protocol::Message {
-                role: match m.role {
-                    protocol::Role::User => "user",
-                    protocol::Role::Assistant => "assistant",
-                    protocol::Role::System => "system",
-                    protocol::Role::Tool => "tool",
-                }.into(),
-                content: serde_json::json!(m.content),
-                // Resumed tool calls are redrawn as tool blocks, results included.
-                tool_calls: m.tool_calls.into_iter().map(|c| lrs::protocol::ToolCall {
-                    function: lrs::protocol::ToolFunction { name: c.name, arguments: c.arguments },
-                }).collect(),
-            }).collect(),
-        })
+    fn session(&self, id: &str) -> Result<Vec<SessionMessage>> {
+        self.sessions.history(id).map_err(|e| anyhow!(e.to_string()))
     }
 
     fn cancel(&self, job_id: &str) -> Result<()> {
@@ -287,16 +259,10 @@ impl Backend for LocalBackend {
         let subscription = bus.subscribe(move |event| {
             raw_tx.send(event).expect("job stream receiver outlives its subscription");
         });
-        let mut tools = ToolNames::default();
         for event in raw_rx.iter() {
-            let terminal = matches!(
-                event,
-                protocol::Event::JobFinished { .. } | protocol::Event::JobFailed { .. }
-            );
-            if let Some(wire) = tools.wire_event(event) {
-                if tx.send(wire).is_err() {
-                    break; // the UI stopped listening; the job keeps running
-                }
+            let terminal = matches!(event, Event::JobFinished { .. } | Event::JobFailed { .. });
+            if tx.send(event).is_err() {
+                break; // the UI stopped listening; the job keeps running
             }
             if terminal {
                 break;
@@ -306,46 +272,6 @@ impl Backend for LocalBackend {
         self.controllers.write().unwrap().remove(job_id);
         self.runtime.jobs.forget(job_id);
         Ok(())
-    }
-}
-
-/// Remembers each tool call's name and arguments from its start event, so the
-/// end event, which carries only the call id, can be shown under its name.
-#[derive(Default)]
-struct ToolNames {
-    calls: HashMap<String, (String, serde_json::Value)>,
-}
-
-impl ToolNames {
-    /// Map a runtime event onto the frontend's wire event. Events the TUI has
-    /// no view for are skipped.
-    fn wire_event(&mut self, event: protocol::Event) -> Option<Event> {
-        match event {
-            protocol::Event::TextDelta { text } => Some(Event::Token { text, run_id: None }),
-            protocol::Event::Thinking { text } => Some(Event::Thinking { text, run_id: None }),
-            // What the next request will carry: the prompt just sent and the reply.
-            protocol::Event::Usage { input_tokens, output_tokens, context_limit } => Some(Event::Usage {
-                context: input_tokens + output_tokens,
-                turn_input: input_tokens,
-                turn_output: output_tokens,
-                context_limit,
-            }),
-            protocol::Event::ToolCallStart { id, name, args } => {
-                self.calls.insert(id, (name.clone(), args.clone()));
-                Some(Event::ToolStarted { name, args, run_id: None })
-            }
-            protocol::Event::ToolCallEnd { id, output, failed } => {
-                let (name, args) = self.calls.remove(&id)
-                    .unwrap_or_else(|| (id, serde_json::Value::Null));
-                Some(Event::ToolFinished { name, args, output, failed, run_id: None })
-            }
-            protocol::Event::JobFinished { .. } => Some(Event::JobFinished { leftover_steers: vec![] }),
-            protocol::Event::JobFailed { error, .. } => Some(Event::JobFailed { error }),
-            protocol::Event::Steered { text } => Some(Event::SteerConsumed { text }),
-            protocol::Event::WidgetUpdated { widget } =>
-                Some(Event::Widget { id: widget.id, markup: Some(widget.body) }),
-            _ => None,
-        }
     }
 }
 
@@ -380,6 +306,11 @@ mod tests {
         });
         let mut ctx = runtime::LoaderCtx::new(plugin.name(), registry.clone());
         std::mem::forget(plugin.apply(&sdk::Config::default(), &mut ctx).unwrap());
+    }
+
+    /// The command output as the lines a popup would show.
+    fn lines(text: String) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
     }
 
     /// A scratch home and project for a full composition.
@@ -431,31 +362,31 @@ mod tests {
         );
         // First prompt: no session yet, the backend creates one.
         let mut req = RunRequest {
-            task: serde_json::json!("ciao"), cwd: ".".into(),
-            session_id: None, model: Some("test/model".into()),
-            effort: None, pane_id: None,
+            text: "ciao".into(), cwd: ".".into(),
+            session_id: String::new(), model: Some("test/model".into()),
+            effort: None, images: vec![],
         };
         let first = backend.start_run(&req).unwrap();
         assert!(!first.session_id.is_empty());
         let (tx, rx) = std::sync::mpsc::channel();
         backend.stream_events(&first.job_id, tx).unwrap();
         let events: Vec<Event> = rx.try_iter().collect();
-        assert!(events.iter().any(|e| matches!(e, Event::Token { text, .. } if text == "hello")));
+        assert!(events.iter().any(|e| matches!(e, Event::TextDelta { text } if text == "hello")));
         assert!(matches!(events.last(), Some(Event::JobFinished { .. })));
         assert!(backend.runtime.jobs.control(&first.job_id).is_none());
 
         // Second prompt in the same session: only its own events, and the
         // conversation now holds both turns.
-        req.session_id = Some(first.session_id.clone());
+        req.session_id = first.session_id.clone();
         let second = backend.start_run(&req).unwrap();
         assert_eq!(second.session_id, first.session_id);
         let (tx, rx) = std::sync::mpsc::channel();
         backend.stream_events(&second.job_id, tx).unwrap();
         let events: Vec<Event> = rx.try_iter().collect();
-        let tokens = events.iter().filter(|e| matches!(e, Event::Token { .. })).count();
+        let tokens = events.iter().filter(|e| matches!(e, Event::TextDelta { .. })).count();
         let finished = events.iter().filter(|e| matches!(e, Event::JobFinished { .. })).count();
         assert_eq!((tokens, finished), (1, 1));
-        let history = backend.session(&first.session_id).unwrap().messages;
+        let history = backend.session(&first.session_id).unwrap();
         assert_eq!(history.len(), 4, "two prompts and two answers");
     }
 
@@ -464,9 +395,9 @@ mod tests {
         let (home, project) = dirs("unknown");
         let backend = LocalBackend::new(&home, &project, None).unwrap();
         let req = RunRequest {
-            task: serde_json::json!("ciao"), cwd: ".".into(),
-            session_id: Some("never-created".into()), model: None,
-            effort: None, pane_id: None,
+            text: "ciao".into(), cwd: ".".into(),
+            session_id: "never-created".into(), model: None,
+            effort: None, images: vec![],
         };
         assert!(backend.start_run(&req).is_err());
     }
@@ -490,7 +421,7 @@ mod tests {
         let backend = LocalBackend::new(&home, &project, Some("ptc")).unwrap();
         let names: Vec<String> = backend.commands().unwrap().into_iter().map(|c| c.name).collect();
         assert!(names.contains(&"/context".to_string()) && names.contains(&"/model".to_string()), "{names:?}");
-        let report = backend.run_command("/context", "", "").unwrap().output;
+        let report = lines(backend.run_command("/context", "", "").unwrap().text);
         assert!(report.contains(&"executor   ptc".to_string()), "{report:?}");
         assert!(report.contains(&"── system prompt".to_string()) && report.contains(&"You are Lele".to_string()), "{report:?}");
         let here = format!("Working directory: {}", project.display());
@@ -506,21 +437,6 @@ mod tests {
         let positions: Vec<usize> = order.iter()
             .map(|l| report.iter().position(|r| r == l).unwrap_or(usize::MAX)).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
-    }
-
-    #[test]
-    fn usage_becomes_the_context_in_use_and_carries_the_window() {
-        let mut names = ToolNames::default();
-        let event = names.wire_event(protocol::Event::Usage {
-            input_tokens: 8_000, output_tokens: 500, context_limit: 32_768,
-        });
-        match event {
-            Some(Event::Usage { context, turn_input, turn_output, context_limit }) => {
-                assert_eq!(context, 8_500, "the next request carries the prompt and the reply");
-                assert_eq!((turn_input, turn_output, context_limit), (8_000, 500, 32_768));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
     }
 
     /// The two real packages together: a code-mode program calls the shell.
@@ -638,8 +554,9 @@ mod tests {
         );
         let turn = |session: Option<String>, text: &str| -> String {
             let req = RunRequest {
-                task: serde_json::json!(text), cwd: project.display().to_string(),
-                session_id: session, model: Some("test/model".into()), effort: None, pane_id: None,
+                text: text.into(), cwd: project.display().to_string(),
+                session_id: session.unwrap_or_default(), model: Some("test/model".into()),
+                effort: None, images: vec![],
             };
             let resp = backend.start_run(&req).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -678,7 +595,7 @@ mod tests {
         assert_eq!(prefix, before);
 
         // And /context shows the same trajectory.
-        let report = backend.run_command("/context", "", &session).unwrap().output;
+        let report = lines(backend.run_command("/context", "", &session).unwrap().text);
         assert!(report.iter().any(|l| l == "▸ assistant · calls read_file"), "{report:?}");
         assert!(report.iter().any(|l| l == "▸ tool · answers call_1"), "{report:?}");
     }
@@ -694,8 +611,9 @@ mod tests {
         let session_id = {
             let backend = LocalBackend::new(&home, &project, Some("native")).unwrap();
             let req = RunRequest {
-                task: serde_json::json!("come configuro il parser?"), cwd: cwd.clone(),
-                session_id: None, model: Some("openrouter/none".into()), effort: None, pane_id: None,
+                text: "come configuro il parser?".into(), cwd: cwd.clone(),
+                session_id: String::new(), model: Some("openrouter/none".into()), effort: None,
+                images: vec![],
             };
             // No provider is configured, so the turn itself fails; the prompt
             // is stored before the model is asked.
@@ -704,14 +622,14 @@ mod tests {
         let reopened = LocalBackend::new(&home, &project, Some("native")).unwrap();
         let rows = reopened.sessions(&cwd).unwrap();
         assert_eq!(rows[0].id, session_id, "{rows:?}");
-        assert_eq!(rows[0].title, "come configuro il parser?");
+        assert_eq!(rows[0].title.as_deref(), Some("come configuro il parser?"));
         assert!(rows[0].message_count >= 1);
         let resumed = reopened.session(&session_id).unwrap();
-        assert_eq!(resumed.messages[0].text(), "come configuro il parser?");
+        assert_eq!(resumed[0].content, "come configuro il parser?");
 
         let names: Vec<String> = reopened.commands().unwrap().into_iter().map(|c| c.name).collect();
         assert!(names.contains(&"/recall".to_string()), "{names:?}");
-        let found = reopened.run_command("/recall", "parser", "").unwrap().output;
+        let found = lines(reopened.run_command("/recall", "parser", "").unwrap().text);
         assert!(found.iter().any(|l| l.contains(&session_id)), "{found:?}");
     }
 }

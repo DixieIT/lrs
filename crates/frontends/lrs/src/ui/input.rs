@@ -654,7 +654,7 @@ mod tests {
     }
 
     use crate::app::commands::Table;
-    use lrs::protocol::CommandSpec;
+    use protocol::CommandSpec;
 
     fn table() -> Table {
         Table::builtin()
@@ -664,12 +664,13 @@ mod tests {
     fn with_goal() -> Table {
         Table::builtin().with_plugins(&[CommandSpec {
             name: "/goal".into(),
-            desc: "Set, pause, resume, or clear a session goal".into(),
-            sub: std::collections::BTreeMap::from([
-                ("<objective>".to_string(), "set a new goal".to_string()),
-                ("pause".to_string(), "pause the goal".to_string()),
-                ("resume".to_string(), "resume a paused goal".to_string()),
-            ]),
+            description: "Set, pause, resume, or clear a session goal".into(),
+            subcommands: vec![
+                "<objective>".to_string(),
+                "pause".to_string(),
+                "resume".to_string(),
+            ],
+            ..Default::default()
         }])
     }
 

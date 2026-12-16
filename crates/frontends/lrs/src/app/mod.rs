@@ -8,6 +8,7 @@ pub mod history;
 pub mod imgpath;
 pub mod keys;
 pub mod log;
+pub mod model_ref;
 pub mod paste;
 pub mod resume;
 pub mod run;
@@ -20,8 +21,9 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use lrs::protocol::{ModelSet, Provider};
-use lrs::protocol::{Event, RunRequest};
+use model_ref::split_ref;
+use protocol::{Event, Health, ImagePart, ModelSet, Provider, RegistrySnapshot, RunRequest};
+use std::collections::HashMap;
 use crate::theme::{self, Theme, DEFAULT_THEME};
 use crate::ui::ask::Ask;
 use crate::ui::block::{self, Block, Level};
@@ -62,7 +64,7 @@ const TICK: Duration = Duration::from_millis(30);
 
 /// What the server can do, listed on startup. Sections with nothing in them are
 /// dropped rather than shown empty — an "extensions: (none)" line is noise.
-fn banner(h: &lrs::protocol::Health) -> Block {
+fn banner(h: &Health) -> Block {
     let sections = [
         ("tools", &h.tools),
         ("plugins", &h.plugins),
@@ -98,7 +100,7 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub catalog: Catalog,
     /// Plugins and extensions discovered for this project.
-    pub registry: lrs::protocol::Registry,
+    pub registry: RegistrySnapshot,
     pub registry_loaded: bool,
     /// Shell-style prompt recall on the up arrow, persisted per project.
     pub hist: History,
@@ -129,13 +131,12 @@ pub struct App {
     pub commands: commands::Table,
     /// Plugin-drawn panels, keyed by widget id.
     pub widgets: Vec<crate::ui::widgets::Widget>,
-    /// Steered messages the running turn has not injected yet. The server says
-    /// when each one is queued and when the loop takes it, so this is what is
-    /// actually pending rather than a guess.
+    /// Steers the user typed into the running turn that the loop has not taken
+    /// yet. Each one leaves when its `Steered` event arrives.
     pub queued: Vec<String>,
-    /// A steer the turn ended before injecting. It becomes the next turn, started
-    /// once the current one has fully wound down.
-    pending_turn: Option<String>,
+    /// Name and arguments of each tool call in flight, by call id. A call's end
+    /// carries only the id, so the transcript block is found through this.
+    tool_calls: HashMap<String, (String, serde_json::Value)>,
 
     client: std::sync::Arc<dyn crate::backend::Backend>,
     cwd: String,
@@ -150,9 +151,6 @@ pub struct App {
     user_commands: Vec<user_commands::UserCommand>,
     /// Commands run with `!` since the last turn: the next one tells the model.
     shell_ran: Vec<shell::Ran>,
-    /// Herdr pane id, forwarded per-run so the herdr plugin in serve can report
-    /// agent state to this pane. `None` outside herdr.
-    pane_id: Option<String>,
     /// Results of off-thread work (catalog, key probe, session read). Kept for the
     /// whole lifetime of the app so a background thread always has somewhere to post.
     side_tx: Sender<Side>,
@@ -176,7 +174,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(client: std::sync::Arc<dyn crate::backend::Backend>, spawned: bool, health: lrs::protocol::Health) -> Self {
+    pub fn new(client: std::sync::Arc<dyn crate::backend::Backend>, health: Health) -> Self {
         let model = health.model.clone();
         let (themes, errors) = theme::load_all();
         let cfg = config::load();
@@ -196,12 +194,6 @@ impl App {
             .unwrap_or_else(|| cwd.clone());
 
         let mut blocks = Vec::new();
-        if spawned {
-            blocks.push(Block::Notice {
-                text: "started lele serve in the background".into(),
-                level: Level::Info,
-            });
-        }
         // Surface bad theme files rather than silently dropping them — a user who
         // just wrote one needs to know why it didn't show up.
         for e in errors {
@@ -263,7 +255,7 @@ impl App {
             commands: builtin.with_user(&user_commands),
             widgets: Vec::new(),
             queued: Vec::new(),
-            pending_turn: None,
+            tool_calls: HashMap::new(),
             client,
             cwd,
             session_id: None,
@@ -271,7 +263,6 @@ impl App {
             shell: None,
             user_commands,
             shell_ran: Vec::new(),
-            pane_id: std::env::var("HERDR_PANE_ID").ok().filter(|s| !s.is_empty()),
             side_tx,
             side_rx,
             model_override: None,
@@ -471,7 +462,7 @@ impl App {
     fn model_rows(&self) -> Vec<Row> {
         let mut groups: Vec<(String, Vec<&String>)> = Vec::new();
         for r in &self.catalog.models {
-            let (prov, _) = lrs::protocol::split_ref(r, &self.catalog.providers);
+            let (prov, _) = split_ref(r, &self.catalog.providers);
             match groups.iter_mut().find(|(name, _)| *name == prov) {
                 Some((_, refs)) => refs.push(r),
                 None => groups.push((prov, vec![r])),
@@ -491,7 +482,7 @@ impl App {
                 .unwrap_or_default();
             rows.push(Row::heading(prov.clone()).hay(format!("{prov} {url}")));
             for r in refs {
-                let (_, mid) = lrs::protocol::split_ref(r, &self.catalog.providers);
+                let (_, mid) = split_ref(r, &self.catalog.providers);
                 let mut row = Row::item(r.clone(), format!("  {mid}")).hay(r.clone());
                 if *r == active {
                     row = row.note("← current");
@@ -727,13 +718,13 @@ impl App {
         let tx = self.side_tx.clone();
         let cwd = self.cwd.clone();
         std::thread::spawn(move || {
-            let msg = match id {
+            let msg: Result<(String, Vec<protocol::SessionMessage>), String> = match id {
                 Some(id) => client.session(&id)
                     .map_err(|e| format!("could not read {id}: {e}"))
-                    .and_then(|s| if s.messages.is_empty() {
+                    .and_then(|m| if m.is_empty() {
                         Err(format!("no session {id} with messages"))
                     } else {
-                        Ok(s)
+                        Ok((id, m))
                     }),
                 None => match client.sessions(&cwd) {
                     Err(e) => Err(format!("could not list sessions: {e}")),
@@ -741,16 +732,17 @@ impl App {
                         None => Err("no earlier session in this project".to_string()),
                         Some(row) => client
                             .session(&row.id)
+                            .map(|m| (row.id.clone(), m))
                             .map_err(|e| format!("could not read {}: {e}", row.id)),
                     },
                 },
             };
             let side = match msg {
-                Ok(session) => {
-                    let blocks = resume::blocks(&session);
+                Ok((session_id, messages)) => {
+                    let blocks = resume::blocks(&messages);
                     Side::Resumed {
-                        summary: resume::summary(&session, &blocks),
-                        session_id: session.session_id.clone(),
+                        summary: resume::summary(&session_id, &blocks),
+                        session_id,
                         blocks,
                         error: None,
                     }
@@ -879,27 +871,17 @@ impl App {
             return;
         }
         // What the transcript shows keeps the chips; what the model receives has
-        // the pastes expanded and the images attached as their own content parts.
-        let images = self.pastes.images_in(&shown);
+        // the pastes expanded and the images attached as their own parts.
+        let images: Option<Vec<ImagePart>> =
+            self.pastes.images_in(&shown).iter().map(|url| image_part(url)).collect();
+        let Some(images) = images else {
+            self.notice("an attached image is not a data URL — attach it again", Level::Error);
+            return;
+        };
         // What the user ran with `!` goes in front of what they say, and is kept
         // until the turn has really started.
         let ran = std::mem::take(&mut self.shell_ran);
         let text = format!("{}{}", shell::preface(&ran), self.pastes.expand(&shown)).trim_end().to_string();
-        let task = if images.is_empty() {
-            serde_json::Value::String(text)
-        } else {
-            let mut parts = Vec::new();
-            if !text.trim().is_empty() {
-                parts.push(serde_json::json!({ "type": "text", "text": text }));
-            }
-            for url in images {
-                parts.push(serde_json::json!({
-                    "type": "image_url",
-                    "image_url": { "url": url },
-                }));
-            }
-            serde_json::Value::Array(parts)
-        };
         // Before `retain_used` drops the blobs: the transcript shows the opening
         // of each paste, not its chip. `[Pasted 52 lines]` above the answer can't
         // tell you whether you sent the right 52 lines.
@@ -911,30 +893,31 @@ impl App {
         self.follow = true;
 
         let req = RunRequest {
-            task,
+            text,
             cwd: self.cwd.clone(),
-            session_id: self.session_id.clone(),
+            session_id: self.session_id.clone().unwrap_or_default(),
             model: self.model_override.clone(),
             effort: self.effort.clone(),
-            pane_id: self.pane_id.clone(),
+            images,
         };
         match self.client.start_run(&req) {
             Ok(resp) => {
                 self.session_id = Some(resp.session_id.clone());
-                self.status.session = resp.session_id;
+                self.status.session = resp.session_id.clone();
                 self.status.busy = true;
 
                 let (tx, rx) = mpsc::channel();
                 self.turn = Some(run::Turn { job_id: resp.job_id.clone(), events: rx, stopping: false });
                 self.spinner.restart();
                 let client = self.client.clone();
+                let (session_id, job_id) = (resp.session_id, resp.job_id.clone());
                 std::thread::spawn(move || {
                     let failed = tx.clone();
-                    if let Err(e) = client.stream_events(&resp.job_id, tx) {
+                    if let Err(e) = client.stream_events(&job_id, tx) {
                         // The stream broke before the job ended: end the turn
                         // with the reason instead of leaving it spinning.
                         let error = format!("lost the event stream: {e}");
-                        if failed.send(lrs::protocol::Event::JobFailed { error }).is_err() {
+                        if failed.send(Event::JobFailed { session_id, job_id, error }).is_err() {
                             log::line(format_args!("event stream lost after the turn was closed"));
                         }
                     }
@@ -942,8 +925,7 @@ impl App {
             }
             Err(e) => {
                 self.shell_ran = ran;
-                let base = self.client.base().to_string();
-                self.notice(format!("could not start the turn via {base}: {e}"), Level::Error)
+                self.notice(format!("could not start the turn: {e}"), Level::Error)
             }
         }
     }
@@ -971,6 +953,8 @@ impl App {
         self.blocks.push(Block::User(self.pastes.preview(&shown)));
         self.pastes.retain_used("");
         self.follow = true;
+        // Pending until the loop takes it: its `Steered` event removes it again.
+        self.queued.push(text.clone());
         self.touch();
 
         // Off-thread like every other call: the UI must keep streaming the turn
@@ -1190,11 +1174,6 @@ impl App {
         if done {
             self.turn = None;
             self.status.busy = false;
-            // Only now, with `busy()` false again, or it would steer itself into
-            // the job that just finished.
-            if let Some(task) = self.pending_turn.take() {
-                self.send_turn(task, false);
-            }
         }
     }
 
@@ -1247,8 +1226,7 @@ impl App {
                     // so go straight to asking for one — the alternative is a 401
                     // on the next turn with no explanation.
                     if let Some(env) = missing_key_env {
-                        let (prov, _) =
-                            lrs::protocol::split_ref(&model, &self.catalog.providers);
+                        let (prov, _) = split_ref(&model, &self.catalog.providers);
                         self.notice(
                             format!("{prov} needs {env} — connecting"),
                             Level::Warn,
@@ -1345,6 +1323,8 @@ impl App {
                     self.set_toast(format!("copied {n} characters to the clipboard"))
                 }
                 Side::Copied(Err(e)) => self.notice(format!("copy failed: {e}"), Level::Warn),
+                // The steer is already in the transcript and the queue; a failure
+                // leaves it queued until the job ends, which is said here.
                 Side::Steered(Ok(())) => {}
                 Side::Steered(Err(e)) => {
                     self.notice(format!("could not steer the turn: {e}"), Level::Warn)
@@ -1355,52 +1335,39 @@ impl App {
                         .with_user(&self.user_commands);
                     self.widgets.clear();
                     for w in widgets {
-                        self.set_widget(&w.id, Some(w.markup));
+                        self.set_widget(&w.id, Some(w.body));
                     }
                 }
                 Side::CancelFailed(e) => self.notice(format!("could not cancel: {e}"), Level::Error),
                 Side::Shell { job, result } => self.shell_finished(job, result),
                 Side::Context(result) => match result {
-                    Ok(res) if res.error.is_none() => {
-                        self.overlay = Some(Overlay::View(Viewer::new("Context", crate::ui::context::rows(&res.output))));
+                    Ok(res) => {
+                        let lines: Vec<String> = res.text.lines().map(str::to_string).collect();
+                        self.overlay = Some(Overlay::View(Viewer::new("Context", crate::ui::context::rows(&lines))));
                     }
-                    Ok(res) => self.notice(format!("/context: {}", res.error.unwrap_or_default()), Level::Error),
                     Err(e) => self.notice(format!("/context: {e}"), Level::Error),
                 },
                 Side::Command { name, result } => match result {
                     Err(e) => self.notice(format!("{name}: {e}"), Level::Error),
                     Ok(res) => {
-                        for line in &res.output {
+                        for line in res.text.lines() {
                             // Handlers print Rich markup — they were written for
                             // Textual. A Notice is plain text, so the tags have to
                             // come off or they show up literally.
                             self.notice(crate::ui::markup::plain(line), Level::Info);
                         }
-                        if let Some(err) = &res.error {
-                            self.notice(format!("{name}: {err}"), Level::Error);
-                        }
-                        if !res.unsupported.is_empty() {
-                            // Better than a command that silently half-runs.
-                            self.notice(
-                                format!(
-                                    "{name} wanted {} — not available outside the Textual TUI",
-                                    res.unsupported.join(", ")
-                                ),
-                                Level::Warn,
-                            );
-                        }
                         // A command run before the first turn gets a session
                         // minted for it; adopt it, or the state the handler just
                         // set would belong to a conversation we never continue.
-                        if self.session_id.is_none() && !res.session_id.is_empty() {
-                            self.session_id = Some(res.session_id.clone());
-                            self.status.session = res.session_id;
+                        if self.session_id.is_none()
+                            && let Some(id) = res.session_id.filter(|id| !id.is_empty())
+                        {
+                            self.session_id = Some(id.clone());
+                            self.status.session = id;
                         }
-                        // The handler may have set or cleared a panel.
-                        self.widgets.clear();
-                        for w in res.widgets {
-                            self.set_widget(&w.id, Some(w.markup));
-                        }
+                        // The handler may have set or cleared a panel: ask the
+                        // backend what this session shows now.
+                        self.fetch_plugins();
                     }
                 },
             }
@@ -1410,54 +1377,20 @@ impl App {
     /// Returns true when the turn has ended.
     fn apply(&mut self, ev: Event) -> bool {
         match ev {
-            Event::Token { text, run_id } => match run_id {
-                Some(id) => self.push_to_agent(id.as_str(), &text),
-                None => self.append_streaming(&text, false),
-            },
-            Event::Thinking { text, run_id } => match run_id {
-                // A child's reasoning belongs inside the child's block, not
-                // interleaved with the parent's.
-                Some(id) => self.push_to_agent(id.as_str(), &text),
-                None => self.append_streaming(&text, true),
-            },
-            Event::AgentStarted { agent_id, run_id: Some(id), .. } => {
-                self.blocks.push(Block::Agent {
-                    run_id: id,
-                    label: format!("Agent({agent_id})"),
-                    text: String::new(),
-                    done: false,
-                });
-                self.follow = true;
+            Event::TextDelta { text } => {
+                self.append_streaming(&text, false);
+                false
             }
-            Event::AgentFinished { run_id: Some(id), .. } => {
-                if let Some(Block::Agent { done, .. }) = self.agent_block(&id) {
-                    *done = true;
-                }
+            Event::Thinking { text } => {
+                self.append_streaming(&text, true);
+                false
             }
-            Event::AgentFinished { run_id: None, result } => {
-                // The main agent's reply normally arrives as streamed tokens,
-                // so this is a no-op. On the failure path (3-attempt API error)
-                // nothing ever streamed: serve.py forwards step()'s message in
-                // `result` and it is the only channel the turn has. Without it
-                // the turn would end in silence.
-                if !result.is_empty() && !matches!(self.blocks.last(), Some(Block::Assistant(_))) {
-                    self.append_streaming(&result, false);
-                }
-            }
-            // A child's own tool calls are narrated inside its block; rendering
-            // them as the parent's would misattribute the work.
-            Event::ToolStarted { name, args, run_id: Some(id) } => {
-                let line = format!("
-{}
-", block::tool_title(&name, &args));
-                self.push_to_agent(&id, &line);
-            }
-            Event::ToolFinished { run_id: Some(_), .. } => {}
-            Event::ToolStarted { name, args, .. } => {
+            Event::ToolCallStart { id, name, args } => {
+                self.tool_calls.insert(id, (name.clone(), args.clone()));
                 // The checklist has its own pinned panel; a transcript block would
                 // duplicate it, and leaving a pending slot here would let the next
                 // tool's result fill the wrong one.
-                if matches!(name.as_str(), "todo_write" | "subagent" | "subagent_fork") {
+                if name == "todo_write" {
                     return false;
                 }
                 self.blocks.push(Block::Tool {
@@ -1469,83 +1402,66 @@ impl App {
                     took: None,
                 });
                 self.follow = true;
+                false
             }
-            Event::ToolFinished { name, args, output, failed, .. } => {
-                // subagent calls already streamed into their Agent block; the
-                // duplicate full text here is only worth showing if it failed.
-                if matches!(name.as_str(), "subagent" | "subagent_fork") {
-                    let low = output.trim_start().to_lowercase();
-                    if low.starts_with("error") || low.starts_with("unknown") {
-                        self.notice(format!("{name}: {output}"), Level::Error);
-                    }
-                    return false;
-                }
-                // `todo` draws itself: its package publishes the checklist as a
-                // plugin panel, which arrives as Event::Widget. Parsing the call's
-                // arguments here as well is how this client used to keep a second
-                // checklist renderer that could disagree with the first.
+            Event::ToolCallEnd { id, output, failed } => {
+                // The end carries only the call id: its name and arguments are
+                // what the start remembered.
+                let (name, args) = self.tool_calls.remove(&id)
+                    .unwrap_or((id, serde_json::Value::Null));
+                // `todo_write` draws itself: its package publishes the checklist as
+                // a plugin panel, which arrives as `WidgetUpdated`.
                 if name == "todo_write" {
                     return false;
                 }
-                self.finish_tool(&name, &args, output, failed)
+                self.finish_tool(&name, &args, output, failed);
+                false
             }
             // A plugin moved a panel mid-turn — a tool setting the goal, typically.
-            Event::Widget { id, markup } => self.set_widget(&id, markup),
-            Event::Usage { context, context_limit, .. } => {
-                self.status.context = context;
+            Event::WidgetUpdated { widget } => {
+                self.set_widget(&widget.id, Some(widget.body));
+                false
+            }
+            // The next request carries the prompt just sent and the reply.
+            Event::Usage { input_tokens, output_tokens, context_limit } => {
+                self.status.context = input_tokens + output_tokens;
                 if context_limit > 0 {
                     self.status.context_limit = context_limit;
                 }
+                false
             }
-            Event::Phase { title } => self.notice(format!("▸ {title}"), Level::Info),
-            Event::Log { message } => self.notice(format!("  {message}"), Level::Info),
-            Event::JobFailed { error } => {
+            Event::JobFailed { error, .. } => {
                 self.notice(format!("error: {error}"), Level::Error);
-                return true;
+                self.end_job();
+                true
             }
-            Event::SteerQueued { text } => self.queued.push(text),
+            Event::JobFinished { .. } => {
+                self.end_job();
+                true
+            }
             // Matched by text rather than popped blindly: the loop drains the
             // whole queue in one go, and the events arrive in that order.
-            Event::SteerConsumed { text } => {
+            Event::Steered { text } => {
                 if let Some(i) = self.queued.iter().position(|q| *q == text) {
                     self.queued.remove(i);
                 }
+                false
             }
-            Event::JobFinished { leftover_steers } => {
-                // The queue belongs to the job that just ended, whatever is left
-                // in it — a steer the loop never reached comes back as leftovers.
-                self.queued.clear();
-                self.pending_turn = (!leftover_steers.is_empty())
-                    .then(|| leftover_steers.join("\n\n"));
-                return true;
+            Event::ApprovalRequired { description, .. } => {
+                self.notice(format!("approval needed: {description}"), Level::Warn);
+                false
             }
-            // agent_started/agent_finished/job_started carry nothing the transcript
-            // needs — the tokens already told the story.
-            _ => {}
+            // The stream already shows the reply as it arrived, and a heartbeat
+            // carries nothing to show.
+            Event::MessageAdded { .. } | Event::Heartbeat => false,
         }
-        false
     }
 
-    fn agent_block(&mut self, run_id: &str) -> Option<&mut Block> {
-        self.blocks.iter_mut().rev().find(
-            |b| matches!(b, Block::Agent { run_id: r, .. } if r == run_id),
-        )
-    }
-
-    /// Append a child's output to its block, creating one if the `agent_started`
-    /// event was missed — a late subscriber must still see the work.
-    fn push_to_agent(&mut self, run_id: &str, text: &str) {
-        if let Some(b) = self.agent_block(run_id) {
-            b.push_text(text);
-        } else {
-            self.blocks.push(Block::Agent {
-                run_id: run_id.to_string(),
-                label: "Agent".into(),
-                text: text.to_string(),
-                done: false,
-            });
-        }
-        self.follow = true;
+    /// What belongs to the job that just ended: its queue, and any call whose
+    /// end never came because the job was cut short.
+    fn end_job(&mut self) {
+        self.queued.clear();
+        self.tool_calls.clear();
     }
 
     fn append_streaming(&mut self, text: &str, thinking: bool) {
@@ -1927,12 +1843,17 @@ fn shell_title(command: &str) -> String {
     block::tool_title("bash", &serde_json::json!({ "command": command }))
 }
 
+/// Split a `data:<media>;base64,<data>` URL into the wire's image part.
+fn image_part(url: &str) -> Option<ImagePart> {
+    let (media_type, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    Some(ImagePart { media_type: media_type.to_string(), data: data.to_string() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "legacy-http")]
-    use crate::net::Client;
     use crate::ui::block::Body;
+    use protocol::{Role, SessionMessage, WidgetRow};
 
     /// Environment variables are process-global, so any test that redirects
     /// `LELE_HOME` has to be the only one doing it. Tests that *write* settings
@@ -1951,8 +1872,8 @@ mod tests {
         guard
     }
 
-    pub(super) fn health_fixture() -> lrs::protocol::Health {
-        lrs::protocol::Health {
+    pub(super) fn health_fixture() -> protocol::Health {
+        protocol::Health {
             model: "test-model".into(),
             context_limit: 200_000,
             tools: vec!["read_file".into(), "bash".into()],
@@ -1962,7 +1883,14 @@ mod tests {
     }
 
     fn app() -> App {
-        App::new(std::sync::Arc::new(crate::backend::HttpBackend(Client::new(1))), false, health_fixture())
+        App::new(std::sync::Arc::new(crate::backend::NullBackend), health_fixture())
+    }
+
+    /// A widget update as the runtime sends it. An empty body removes the panel.
+    fn widget(id: &str, body: &str) -> Event {
+        Event::WidgetUpdated {
+            widget: WidgetRow { session_id: "s".into(), id: id.into(), title: String::new(), body: body.into() },
+        }
     }
 
     fn last_text(a: &App) -> String {
@@ -1977,8 +1905,8 @@ mod tests {
     fn streamed_tokens_coalesce_into_one_block() {
         let mut a = app();
         let before = a.blocks.len();
-        a.apply(Event::Token { text: "ci".into(), run_id: None });
-        a.apply(Event::Token { text: "ao".into(), run_id: None });
+        a.apply(Event::TextDelta { text: "ci".into() });
+        a.apply(Event::TextDelta { text: "ao".into() });
         assert_eq!(a.blocks.len(), before + 1, "each token must not spawn a block");
         assert_eq!(last_text(&a), "ciao");
     }
@@ -1986,24 +1914,18 @@ mod tests {
     #[test]
     fn thinking_and_answer_stay_separate_blocks() {
         let mut a = app();
-        a.apply(Event::Thinking { text: "hmm".into(), run_id: None });
-        a.apply(Event::Token { text: "ecco".into(), run_id: None });
+        a.apply(Event::Thinking { text: "hmm".into() });
+        a.apply(Event::TextDelta { text: "ecco".into() });
         assert!(matches!(a.blocks[a.blocks.len() - 2], Block::Thinking(_)));
         assert!(matches!(a.blocks[a.blocks.len() - 1], Block::Assistant(_)));
     }
 
     #[test]
-    fn tools_resolve_first_started_first() {
+    fn each_end_fills_the_block_of_its_own_start() {
         let mut a = app();
-        a.apply(Event::ToolStarted { name: "read_file".into(), args: serde_json::json!({"path":"a"}), run_id: None });
-        a.apply(Event::ToolStarted { name: "read_file".into(), args: serde_json::json!({"path":"b"}), run_id: None });
-        a.apply(Event::ToolFinished {
-            name: "read_file".into(),
-            args: serde_json::json!({"path":"a"}),
-            output: "primo".into(),
-            failed: false,
-            run_id: None,
-        });
+        a.apply(Event::ToolCallStart { id: "a".into(), name: "read_file".into(), args: serde_json::json!({"path":"a"}) });
+        a.apply(Event::ToolCallStart { id: "b".into(), name: "read_file".into(), args: serde_json::json!({"path":"b"}) });
+        a.apply(Event::ToolCallEnd { id: "a".into(), output: "primo".into(), failed: false });
         let tools: Vec<&Block> = a.blocks.iter().filter(|b| matches!(b, Block::Tool { .. })).collect();
         match (&tools[0], &tools[1]) {
             (Block::Tool { body: Some(x), .. }, Block::Tool { body: None, .. }) => {
@@ -2016,27 +1938,19 @@ mod tests {
     #[test]
     fn a_finish_without_a_start_still_renders() {
         let mut a = app();
-        a.apply(Event::ToolFinished {
-            name: "bash".into(),
-            args: serde_json::json!({"command":"ls"}),
-            output: "out".into(),
-            failed: false,
-            run_id: None,
-        });
+        a.apply(Event::ToolCallEnd { id: "orfano".into(), output: "out".into(), failed: false });
         assert!(a.blocks.iter().any(|b| matches!(b, Block::Tool { body: Some(_), .. })));
     }
 
     #[test]
     fn apply_patch_shows_the_patch_not_the_ack() {
         let mut a = app();
-        a.apply(Event::ToolStarted { name: "apply_patch".into(), args: serde_json::json!({}), run_id: None });
-        a.apply(Event::ToolFinished {
+        a.apply(Event::ToolCallStart {
+            id: "p1".into(),
             name: "apply_patch".into(),
             args: serde_json::json!({"patch": "+ new line"}),
-            output: "ok".into(),
-            failed: false,
-            run_id: None,
         });
+        a.apply(Event::ToolCallEnd { id: "p1".into(), output: "ok".into(), failed: false });
         let found = a.blocks.iter().any(
             |b| matches!(b, Block::Tool { body: Some(s), kind: Body::Diff, .. } if s == "+ new line"),
         );
@@ -2046,17 +1960,37 @@ mod tests {
     #[test]
     fn job_end_events_report_completion() {
         let mut a = app();
-        assert!(a.apply(Event::JobFinished { leftover_steers: Vec::new() }));
-        assert!(a.apply(Event::JobFailed { error: "boom".into() }));
-        assert!(!a.apply(Event::Token { text: "x".into(), run_id: None }));
+        assert!(a.apply(Event::JobFinished { session_id: "s".into(), job_id: "j".into() }));
+        assert!(a.apply(Event::JobFailed { session_id: "s".into(), job_id: "j".into(), error: "boom".into() }));
+        assert!(!a.apply(Event::TextDelta { text: "x".into() }));
     }
 
     #[test]
-    fn an_unknown_event_changes_nothing() {
+    fn bookkeeping_events_change_nothing_on_screen() {
         let mut a = app();
         let before = a.blocks.len();
-        assert!(!a.apply(Event::Unknown));
+        assert!(!a.apply(Event::Heartbeat));
+        assert!(!a.apply(Event::MessageAdded {
+            message: SessionMessage {
+                id: "m".into(), role: Role::Assistant, content: "ciao".into(),
+                created_at: 0, tool_calls: vec![],
+            },
+        }));
         assert_eq!(a.blocks.len(), before);
+    }
+
+    #[test]
+    fn an_attached_image_is_sent_as_media_type_and_base64() {
+        let part = image_part("data:image/png;base64,AAAA").unwrap();
+        assert_eq!((part.media_type.as_str(), part.data.as_str()), ("image/png", "AAAA"));
+        assert!(image_part("https://example.test/a.png").is_none());
+    }
+
+    #[test]
+    fn an_approval_request_is_shown_as_a_notice() {
+        let mut a = app();
+        assert!(!a.apply(Event::ApprovalRequired { id: "x".into(), description: "bash: rm".into() }));
+        assert!(matches!(a.blocks.last(), Some(Block::Notice { level: Level::Warn, .. })));
     }
 
     #[test]
@@ -2599,14 +2533,12 @@ mod tests {
 
     // ── plugins ───────────────────────────────────────────────────────────────
 
-    fn goal_spec() -> lrs::protocol::CommandSpec {
-        lrs::protocol::CommandSpec {
+    fn goal_spec() -> protocol::CommandSpec {
+        protocol::CommandSpec {
             name: "/goal".into(),
-            desc: "Set, pause, resume, or clear a session goal".into(),
-            sub: std::collections::BTreeMap::from([
-                ("<objective>".to_string(), "set a new goal".to_string()),
-                ("pause".to_string(), "pause the goal".to_string()),
-            ]),
+            description: "Set, pause, resume, or clear a session goal".into(),
+            subcommands: vec!["<objective>".into(), "pause".into()],
+            ..Default::default()
         }
     }
 
@@ -2681,22 +2613,21 @@ mod tests {
     // ── steering ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn a_queued_steer_shows_until_the_loop_takes_it() {
+    fn a_steer_shows_until_the_loop_takes_it() {
         let mut a = app();
-        a.apply(Event::SteerQueued { text: "usa il file vecchio".into() });
+        let _tx = make_busy(&mut a);
+        a.steer("usa il file vecchio".into());
         assert_eq!(a.queued, vec!["usa il file vecchio".to_string()]);
 
-        a.apply(Event::SteerConsumed { text: "usa il file vecchio".into() });
+        a.apply(Event::Steered { text: "usa il file vecchio".into() });
         assert!(a.queued.is_empty(), "the strip would sit there for the rest of the turn");
     }
 
     #[test]
     fn consuming_one_steer_leaves_the_others_queued() {
         let mut a = app();
-        for t in ["uno", "due", "tre"] {
-            a.apply(Event::SteerQueued { text: t.into() });
-        }
-        a.apply(Event::SteerConsumed { text: "due".into() });
+        a.queued = ["uno", "due", "tre"].map(String::from).to_vec();
+        a.apply(Event::Steered { text: "due".into() });
         assert_eq!(a.queued, vec!["uno".to_string(), "tre".to_string()]);
     }
 
@@ -2705,30 +2636,16 @@ mod tests {
         // The stream can be joined late, so a consumed event may name something
         // this client never saw queued.
         let mut a = app();
-        a.apply(Event::SteerConsumed { text: "mai visto".into() });
+        a.apply(Event::Steered { text: "mai visto".into() });
         assert!(a.queued.is_empty());
     }
 
     #[test]
     fn the_queue_is_emptied_when_the_turn_ends() {
         let mut a = app();
-        a.apply(Event::SteerQueued { text: "in coda".into() });
-        assert!(a.apply(Event::JobFinished { leftover_steers: Vec::new() }));
+        a.queued.push("in coda".into());
+        assert!(a.apply(Event::JobFinished { session_id: "s".into(), job_id: "j".into() }));
         assert!(a.queued.is_empty(), "a dead job's queue is nobody's");
-    }
-
-    #[test]
-    fn a_leftover_steer_becomes_the_next_turn() {
-        let mut a = app();
-        a.apply(Event::JobFinished { leftover_steers: vec!["troppo tardi".into()] });
-        assert_eq!(a.pending_turn.as_deref(), Some("troppo tardi"));
-    }
-
-    #[test]
-    fn several_leftovers_are_joined_into_one_turn() {
-        let mut a = app();
-        a.apply(Event::JobFinished { leftover_steers: vec!["uno".into(), "due".into()] });
-        assert_eq!(a.pending_turn.as_deref(), Some("uno\n\ndue"));
     }
 
     #[test]
@@ -2743,7 +2660,7 @@ mod tests {
     #[test]
     fn the_steer_queue_is_drawn_above_the_prompt() {
         let mut a = app();
-        a.apply(Event::SteerQueued { text: "aspetta un attimo".into() });
+        a.queued.push("aspetta un attimo".into());
         let s = screen(&mut a, 60, 12).join("\n");
         assert!(s.contains("⤷ aspetta un attimo"), "queue strip not drawn:\n{s}");
     }
@@ -3079,9 +2996,9 @@ mod tests {
         assert!(a.ed.is_empty());
     }
 
-    fn registry_fixture() -> lrs::protocol::Registry {
-        use lrs::protocol::RegistryEntry;
-        lrs::protocol::Registry {
+    fn registry_fixture() -> protocol::RegistrySnapshot {
+        use protocol::RegistryEntry;
+        protocol::RegistrySnapshot {
             plugins: vec![
                 RegistryEntry {
                     name: "goal".into(),
@@ -3190,7 +3107,7 @@ mod tests {
     fn a_failed_reload_says_so_instead_of_claiming_success() {
         let mut a = app();
         a.side_tx
-            .send(Side::Reloaded(Ok(lrs::protocol::Registry {
+            .send(Side::Reloaded(Ok(protocol::RegistrySnapshot {
                 error: Some("plugin roast: SyntaxError".into()),
                 ..Default::default()
             })))
@@ -3206,8 +3123,8 @@ mod tests {
         a.side_tx
             .send(Side::Command {
                 name: "/plugins".into(),
-                result: Ok(lrs::protocol::CommandResult {
-                    output: vec!["[bold green]●[/bold green] goal  attivo".into()],
+                result: Ok(protocol::CommandResult {
+                    text: "[bold green]●[/bold green] goal  attivo".into(),
                     ..Default::default()
                 }),
             })
@@ -3223,10 +3140,7 @@ mod tests {
         // The goal tool runs mid-turn; waiting for the next poll would show the
         // objective only after the answer had finished streaming.
         let mut a = app();
-        a.apply(Event::Widget {
-            id: "goal".into(),
-            markup: Some("Pursuing goal ([bold cyan]…[/bold cyan] spedire)".into()),
-        });
+        a.apply(widget("goal", "Pursuing goal ([bold cyan]…[/bold cyan] spedire)"));
         assert_eq!(a.widgets.len(), 1);
         assert_eq!(a.widgets[0].id, "goal");
 
@@ -3238,36 +3152,29 @@ mod tests {
     #[test]
     fn clearing_a_widget_takes_its_row_back() {
         let mut a = app();
-        a.apply(Event::Widget { id: "goal".into(), markup: Some("x".into()) });
+        a.apply(widget("goal", "x"));
         assert_eq!(a.widgets.len(), 1);
-        a.apply(Event::Widget { id: "goal".into(), markup: None });
+        a.apply(widget("goal", ""));
         assert!(a.widgets.is_empty());
         let joined = screen(&mut a, 60, 14).join("\n");
         assert!(!joined.contains('▎'), "the strip is still drawn:\n{joined}");
     }
 
     #[test]
-    fn a_plugin_commands_output_lands_in_the_transcript_with_its_widget() {
+    fn a_plugin_commands_output_lands_in_the_transcript() {
         let mut a = app();
         a.side_tx
             .send(Side::Command {
                 name: "/goal".into(),
-                result: Ok(lrs::protocol::CommandResult {
-                    output: vec!["Goal set: spedire".into()],
-                    unsupported: Vec::new(),
-                    error: None,
-                    widgets: vec![lrs::protocol::WidgetRow {
-                        id: "goal".into(),
-                        markup: "Pursuing goal (… spedire)".into(),
-                    }],
-                    session_id: "20250101_120000_abcdef".into(),
+                result: Ok(protocol::CommandResult {
+                    text: "Goal set: spedire".into(),
+                    session_id: Some("20250101_120000_abcdef".into()),
                 }),
             })
             .unwrap();
         a.pump();
         let said = format!("{:?}", a.blocks);
         assert!(said.contains("Goal set: spedire"), "output missing: {said}");
-        assert_eq!(a.widgets.len(), 1, "the widget the handler set is missing");
     }
 
     #[test]
@@ -3279,12 +3186,9 @@ mod tests {
         a.side_tx
             .send(Side::Command {
                 name: "/goal".into(),
-                result: Ok(lrs::protocol::CommandResult {
-                    output: vec!["Goal set: x".into()],
-                    unsupported: Vec::new(),
-                    error: None,
-                    widgets: Vec::new(),
-                    session_id: "20250101_120000_abcdef".into(),
+                result: Ok(protocol::CommandResult {
+                    text: "Goal set: x".into(),
+                    session_id: Some("20250101_120000_abcdef".into()),
                 }),
             })
             .unwrap();
@@ -3299,8 +3203,8 @@ mod tests {
         a.side_tx
             .send(Side::Command {
                 name: "/goal".into(),
-                result: Ok(lrs::protocol::CommandResult {
-                    session_id: "altra".into(),
+                result: Ok(protocol::CommandResult {
+                    session_id: Some("altra".into()),
                     ..Default::default()
                 }),
             })
@@ -3313,31 +3217,10 @@ mod tests {
     fn a_new_session_drops_the_plugin_panels() {
         // They belong to the conversation that set them.
         let mut a = app();
-        a.apply(Event::Widget { id: "goal".into(), markup: Some("vecchio".into()) });
+        a.apply(widget("goal", "vecchio"));
         a.ed.set("/clear");
         a.submit();
         assert!(a.widgets.is_empty());
-    }
-
-    #[test]
-    fn a_command_needing_the_textual_tui_says_so_instead_of_half_running() {
-        let mut a = app();
-        a.side_tx
-            .send(Side::Command {
-                name: "/diff".into(),
-                result: Ok(lrs::protocol::CommandResult {
-                    output: Vec::new(),
-                    unsupported: vec!["push_screen".into()],
-                    error: None,
-                    widgets: Vec::new(),
-                    session_id: String::new(),
-                }),
-            })
-            .unwrap();
-        a.pump();
-        let said = format!("{:?}", a.blocks);
-        assert!(said.contains("push_screen"), "silently did nothing: {said}");
-        assert!(matches!(a.blocks.last(), Some(Block::Notice { level: Level::Warn, .. })));
     }
 
     #[test]
@@ -3473,12 +3356,12 @@ mod tests {
     fn a_reply_reports_the_window_and_how_much_of_it_is_used() {
         let mut a = app();
         a.status.context_limit = 0;
-        a.apply(Event::Usage { context: 9_000, turn_input: 8_000, turn_output: 1_000, context_limit: 32_768 });
+        a.apply(Event::Usage { input_tokens: 8_000, output_tokens: 1_000, context_limit: 32_768 });
         assert_eq!(a.status.context, 9_000);
         assert_eq!(a.status.context_limit, 32_768);
 
         // A backend that does not know the window must not wipe one already known.
-        a.apply(Event::Usage { context: 10_000, turn_input: 0, turn_output: 0, context_limit: 0 });
+        a.apply(Event::Usage { input_tokens: 10_000, output_tokens: 0, context_limit: 0 });
         assert_eq!(a.status.context_limit, 32_768);
     }
 
@@ -3486,7 +3369,7 @@ mod tests {
     fn the_context_limit_from_health_reaches_the_gauge() {
         let mut a = app();
         assert_eq!(a.status.context_limit, 200_000);
-        a.apply(Event::Usage { context: 20_000, turn_input: 0, turn_output: 0, context_limit: 0 });
+        a.apply(Event::Usage { input_tokens: 20_000, output_tokens: 0, context_limit: 0 });
         let s = screen(&mut a, 70, 10);
         assert!(s[9].contains("20.0k/200.0k"), "status row was {:?}", s[9]);
     }
@@ -3499,8 +3382,8 @@ mod tests {
         let mut a = app();
         a.blocks.clear();
         a.touch();
-        a.apply(Event::Thinking { text: "17 non ha divisori".into(), run_id: None });
-        a.apply(Event::Token { text: "primo".into(), run_id: None });
+        a.apply(Event::Thinking { text: "17 non ha divisori".into() });
+        a.apply(Event::TextDelta { text: "primo".into() });
         a.touch();
 
         let s = screen(&mut a, 60, 12).join("\n");
@@ -3732,7 +3615,7 @@ mod tests {
         let tx = make_busy(&mut a);
         a.turn.as_mut().unwrap().stopping = true;
         assert!(a.cancelling());
-        tx.send(Event::JobFinished { leftover_steers: Vec::new() }).unwrap();
+        tx.send(Event::JobFinished { session_id: "s".into(), job_id: "job".into() }).unwrap();
         a.pump();
         assert!(!a.busy(), "the turn is over");
         assert!(!a.cancelling(), "and the next one starts with no stop pending");
@@ -3806,24 +3689,29 @@ mod tests {
         let _ = screen(&mut a, 40, 4);
     }
 
-    fn todo_event(items: serde_json::Value) -> Event {
-        Event::ToolFinished { name: "todo_write".into(), args: serde_json::json!({"items": items}), output: "ok".into(), failed: false, run_id: None }
+    /// The end of a `todo_write` call. Its start and end share `id`.
+    fn todo_end(id: &str) -> Event {
+        Event::ToolCallEnd { id: id.into(), output: "ok".into(), failed: false }
+    }
+
+    fn todo_start(id: &str) -> Event {
+        Event::ToolCallStart { id: id.into(), name: "todo_write".into(), args: serde_json::json!({}) }
     }
 
     /// What the todo package publishes: the rendered checklist, as a plugin panel
     /// keyed `todo`. This client no longer builds that markup itself.
     fn todo_panel(markup: &str) -> Event {
-        Event::Widget { id: "todo".into(), markup: Some(markup.into()) }
+        widget("todo", markup)
     }
 
     #[test]
     fn a_second_todo_call_replaces_the_first_instead_of_stacking() {
         let mut a = app();
         let before = a.blocks.len();
-        a.apply(Event::ToolStarted { name: "todo_write".into(), args: serde_json::json!({}), run_id: None });
-        a.apply(todo_event(serde_json::json!([{"content": "fare", "status": "pending"}])));
-        a.apply(Event::ToolStarted { name: "todo_write".into(), args: serde_json::json!({}), run_id: None });
-        a.apply(todo_event(serde_json::json!([{"content": "fare", "status": "completed"}])));
+        a.apply(todo_start("t1"));
+        a.apply(todo_end("t1"));
+        a.apply(todo_start("t2"));
+        a.apply(todo_end("t2"));
 
         assert_eq!(a.blocks.len(), before, "todo must not append transcript blocks");
         // The panel is keyed, so a second publish replaces the first rather than
@@ -3854,7 +3742,7 @@ mod tests {
         let mut a = app();
         a.apply(todo_panel("todo 0/1\n[ ] x"));
         assert!(!a.widgets.is_empty());
-        a.apply(Event::Widget { id: "todo".into(), markup: None });
+        a.apply(widget("todo", ""));
         assert!(a.widgets.is_empty());
         assert!(!screen(&mut a, 60, 14).join("\n").contains("todo "));
     }
@@ -3864,16 +3752,10 @@ mod tests {
         // The FIFO pairs each finish with the oldest unfinished tool. A todo that
         // left a pending slot behind would make the next result land in it.
         let mut a = app();
-        a.apply(Event::ToolStarted { name: "read_file".into(), args: serde_json::json!({"path": "a"}), run_id: None });
-        a.apply(Event::ToolStarted { name: "todo_write".into(), args: serde_json::json!({}), run_id: None });
-        a.apply(todo_event(serde_json::json!([{"content": "x", "status": "pending"}])));
-        a.apply(Event::ToolFinished {
-            name: "read_file".into(),
-            args: serde_json::json!({"path": "a"}),
-            output: "contenuto".into(),
-            failed: false,
-            run_id: None,
-        });
+        a.apply(Event::ToolCallStart { id: "r".into(), name: "read_file".into(), args: serde_json::json!({"path": "a"}) });
+        a.apply(todo_start("t"));
+        a.apply(todo_end("t"));
+        a.apply(Event::ToolCallEnd { id: "r".into(), output: "contenuto".into(), failed: false });
         let filled = a.blocks.iter().any(
             |b| matches!(b, Block::Tool { title, body: Some(s), .. } if title.contains('a') && s == "contenuto"),
         );
@@ -3887,213 +3769,6 @@ mod tests {
         a.ed.set("/clear");
         a.submit();
         assert!(a.widgets.is_empty(), "a stale checklist would carry into the new session");
-    }
-
-    fn child_started(a: &mut App, run: &str, agent: &str) {
-        a.apply(Event::AgentStarted {
-            agent_id: agent.into(),
-            parent_id: Some("main".into()),
-            run_id: Some(run.into()),
-        });
-    }
-
-    #[test]
-    fn a_sub_agent_gets_its_own_block_not_the_parents_tool_slot() {
-        let mut a = app();
-        let before = a.blocks.len();
-        // The parent's subagent call must not draw a block: the child's own block
-        // is the UI, and two would show the same work twice.
-        a.apply(Event::ToolStarted {
-            name: "subagent".into(),
-            args: serde_json::json!({"agent": "explore"}),
-            run_id: None,
-        });
-        assert_eq!(a.blocks.len(), before, "parent drew a duplicate block");
-
-        child_started(&mut a, "r1", "explore");
-        let labelled = a.blocks.iter().any(
-            |b| matches!(b, Block::Agent { label, .. } if label == "Agent(explore)"),
-        );
-        assert!(labelled, "expected Agent(explore), got {:?}", a.blocks.last());
-    }
-
-    #[test]
-    fn child_tokens_stream_into_the_child_block_not_the_answer() {
-        let mut a = app();
-        child_started(&mut a, "r1", "explore");
-        a.apply(Event::Token { text: "riga uno\n".into(), run_id: Some("r1".into()) });
-        a.apply(Event::Token { text: "riga due".into(), run_id: Some("r1".into()) });
-        // ...while the parent's own tokens stay separate.
-        a.apply(Event::Token { text: "conclusione".into(), run_id: None });
-
-        let agent_text = a.blocks.iter().find_map(
-            |b| match b { Block::Agent { text, .. } => Some(text.clone()), _ => None },
-        );
-        assert_eq!(agent_text.as_deref(), Some("riga uno\nriga due"));
-        assert!(
-            a.blocks.iter().any(|b| matches!(b, Block::Assistant(s) if s == "conclusione")),
-            "parent output was swallowed by the child block"
-        );
-    }
-
-    #[test]
-    fn a_long_child_report_is_truncated_to_its_tail() {
-        let mut a = app();
-        a.blocks.clear();
-        child_started(&mut a, "r1", "explore");
-        for i in 0..60 {
-            a.apply(Event::Token { text: format!("riga {i}\n"), run_id: Some("r1".into()) });
-        }
-        a.touch();
-
-        let s = screen(&mut a, 60, 20).join("\n");
-        assert!(s.contains("riga 59"), "the live edge must be visible:\n{s}");
-        assert!(!s.contains("riga 0\n"), "the head should be folded away:\n{s}");
-        assert!(s.contains("earlier lines (^o)"), "no expand hint:\n{s}");
-    }
-
-    #[test]
-    fn ctrl_o_reveals_the_whole_child_report() {
-        let mut a = app();
-        a.blocks.clear();
-        child_started(&mut a, "r1", "explore");
-        for i in 0..60 {
-            a.apply(Event::Token { text: format!("riga {i}\n"), run_id: Some("r1".into()) });
-        }
-        a.touch();
-        let collapsed = chat::lines(&a.blocks, &a.theme, false, 80).len();
-        let expanded = chat::lines(&a.blocks, &a.theme, true, 80).len();
-        assert!(expanded > collapsed + 40, "expand did not reveal the body");
-    }
-
-    #[test]
-    fn a_sub_agents_markdown_is_rendered_not_shown_raw() {
-        let mut a = app();
-        a.blocks.clear();
-        child_started(&mut a, "r1", "explore");
-        a.apply(Event::Token {
-            text: "**Verificato:**\n- `src/app/` esiste\n".into(),
-            run_id: Some("r1".into()),
-        });
-        a.touch();
-
-        let s = screen(&mut a, 70, 16).join("\n");
-        assert!(s.contains("Verificato:"), "text missing:\n{s}");
-        assert!(!s.contains("**"), "raw bold markers leaked:\n{s}");
-        assert!(!s.contains('`'), "raw backticks leaked:\n{s}");
-        assert!(s.contains('•'), "list not rendered:\n{s}");
-    }
-
-    #[test]
-    fn the_boundary_between_a_sub_agent_and_the_answer_is_visible() {
-        let mut a = app();
-        a.blocks.clear();
-        child_started(&mut a, "r1", "explore");
-        a.apply(Event::Token { text: "quel che ho trovato".into(), run_id: Some("r1".into()) });
-        a.apply(Event::AgentFinished { result: String::new(), run_id: Some("r1".into()) });
-        a.apply(Event::Token { text: "la mia sintesi".into(), run_id: None });
-        a.touch();
-
-        let s = screen(&mut a, 70, 16);
-        let joined = s.join("\n");
-        let child = s.iter().position(|l| l.contains("quel che ho trovato")).unwrap();
-        let close = s.iter().position(|l| l.trim_start().starts_with('╰')).expect(
-            &format!("no closing edge:\n{joined}"),
-        );
-        let parent = s.iter().position(|l| l.contains("la mia sintesi")).unwrap();
-        assert!(child < close && close < parent, "boundary out of order:\n{joined}");
-    }
-
-    #[test]
-    fn a_failed_turn_without_streamed_tokens_still_shows_the_error() {
-        // A 3-attempt API failure streams nothing: the error text arrives only
-        // in agent_finished.result and must not end the turn in silence.
-        let mut a = app();
-        a.blocks.clear();
-        a.blocks.push(Block::User("domanda".into()));
-        a.apply(Event::AgentFinished {
-            result: "[turn stopped: API call failed after 3 attempts: 429]".into(),
-            run_id: None,
-        });
-        assert_eq!(
-            last_text(&a),
-            "[turn stopped: API call failed after 3 attempts: 429]",
-            "the error must be visible in the transcript"
-        );
-    }
-
-    #[test]
-    fn agent_finished_does_not_duplicate_a_streamed_reply() {
-        // A normal turn already showed the reply as streamed tokens; the
-        // authoritative result arriving after it must not be appended twice.
-        let mut a = app();
-        a.blocks.clear();
-        a.apply(Event::Token { text: "ciao".into(), run_id: None });
-        a.apply(Event::AgentFinished { result: "ciao".into(), run_id: None });
-        assert_eq!(a.blocks.len(), 1, "the reply must not be duplicated");
-        assert_eq!(last_text(&a), "ciao");
-    }
-
-    #[test]
-    fn every_wrapped_row_of_a_sub_agent_keeps_its_gutter() {
-        // The gutter is a prefix span; if the body were wrapped afterwards the
-        // continuation rows would fall outside it and the block would look open.
-        let mut a = app();
-        a.blocks.clear();
-        child_started(&mut a, "r1", "explore");
-        a.apply(Event::Token { text: "parola ".repeat(40), run_id: Some("r1".into()) });
-        a.touch();
-
-        let s = screen(&mut a, 40, 20);
-        let body: Vec<&String> = s.iter().filter(|l| l.contains("parola")).collect();
-        assert!(body.len() > 2, "expected several wrapped rows, got {}", body.len());
-        for l in body {
-            assert!(l.trim_start().starts_with('│'), "row escaped the gutter: {l:?}");
-        }
-    }
-
-    #[test]
-    fn a_child_tool_call_is_narrated_inside_the_child_block() {
-        let mut a = app();
-        child_started(&mut a, "r1", "explore");
-        a.apply(Event::ToolStarted {
-            name: "read_file".into(),
-            args: serde_json::json!({"path": "src/a.rs"}),
-            run_id: Some("r1".into()),
-        });
-        let text = a.blocks.iter().find_map(
-            |b| match b { Block::Agent { text, .. } => Some(text.clone()), _ => None },
-        ).unwrap_or_default();
-        assert!(text.contains("read_file  src/a.rs"), "got {text:?}");
-        // and it must not appear as one of the parent's tools
-        assert!(!a.blocks.iter().any(|b| matches!(b, Block::Tool { .. })));
-    }
-
-    #[test]
-    fn a_failed_subagent_still_surfaces() {
-        // The child block is the normal UI, but a failure never got one.
-        let mut a = app();
-        a.apply(Event::ToolFinished {
-            name: "subagent".into(),
-            args: serde_json::json!({"agent": "explore"}),
-            output: "error: unknown agent".into(),
-            failed: false,
-            run_id: None,
-        });
-        assert!(
-            a.blocks.iter().any(|b| matches!(b, Block::Notice { level: Level::Error, .. })),
-            "a failed subagent vanished"
-        );
-    }
-
-    #[test]
-    fn child_output_arriving_before_its_start_event_is_not_lost() {
-        let mut a = app();
-        a.apply(Event::Token { text: "orfano".into(), run_id: Some("r9".into()) });
-        assert!(
-            a.blocks.iter().any(|b| matches!(b, Block::Agent { text, .. } if text == "orfano")),
-            "dropped a child's output"
-        );
     }
 
     #[test]
@@ -4187,7 +3862,7 @@ mod tests {
         let mut a = app();
         a.set_theme("nord");
         // A fresh app in the same LELE_HOME must come up on the saved theme.
-        let b = App::new(std::sync::Arc::new(crate::backend::HttpBackend(Client::new(1))), false, health_fixture());
+        let b = App::new(std::sync::Arc::new(crate::backend::NullBackend), health_fixture());
         assert_eq!(b.theme.name, "nord");
     }
 

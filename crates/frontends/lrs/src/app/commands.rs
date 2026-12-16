@@ -9,6 +9,7 @@
 //! Textual TUI, without this crate knowing a thing about goal.
 
 use super::user_commands::UserCommand;
+use protocol::CommandSpec;
 use std::collections::BTreeMap;
 
 /// The registry, also used to build the completion menu.
@@ -109,7 +110,7 @@ impl Table {
     /// Merge in the server's plugin commands. Built-ins win on a name clash, the
     /// same rule `merge_plugin_commands` applies on the Python side — otherwise a
     /// plugin could shadow `/quit`.
-    pub fn with_plugins(mut self, specs: &[lrs::protocol::CommandSpec]) -> Self {
+    pub fn with_plugins(mut self, specs: &[CommandSpec]) -> Self {
         self.entries.retain(|e| e.source != Source::Plugin);
         for spec in specs {
             if self.entries.iter().any(|e| e.name == spec.name) {
@@ -117,8 +118,9 @@ impl Table {
             }
             self.entries.push(Entry {
                 name: spec.name.clone(),
-                desc: spec.desc.clone(),
-                sub: spec.sub.clone(),
+                desc: spec.description.clone(),
+                // Subcommands are named by the plugin but described by nothing.
+                sub: spec.subcommands.iter().map(|s| (s.clone(), String::new())).collect(),
                 source: Source::Plugin,
             });
         }
@@ -240,7 +242,7 @@ pub const KEYS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lrs::protocol::CommandSpec;
+    use protocol::CommandSpec;
 
     /// Built-ins only — what most of these tests care about.
     fn t() -> Table {
@@ -275,13 +277,14 @@ mod tests {
     fn with_goal() -> Table {
         Table::builtin().with_plugins(&[CommandSpec {
             name: "/goal".into(),
-            desc: "Set, pause, resume, or clear a session goal".into(),
-            sub: BTreeMap::from([
-                ("<objective>".to_string(), "set a new goal and start pursuing it".to_string()),
-                ("pause".to_string(), "pause the goal".to_string()),
-                ("resume".to_string(), "resume a paused goal".to_string()),
-                ("clear".to_string(), "clear the goal and hide the widget".to_string()),
-            ]),
+            description: "Set, pause, resume, or clear a session goal".into(),
+            subcommands: vec![
+                "<objective>".to_string(),
+                "pause".to_string(),
+                "resume".to_string(),
+                "clear".to_string(),
+            ],
+            ..Default::default()
         }])
     }
 
@@ -308,8 +311,8 @@ mod tests {
     fn a_plugin_cannot_shadow_a_builtin() {
         let table = Table::builtin().with_plugins(&[CommandSpec {
             name: "/quit".into(),
-            desc: "hijacked".into(),
-            sub: BTreeMap::new(),
+            description: "hijacked".into(),
+            ..Default::default()
         }]);
         assert_eq!(parse("/quit", &table), Command::Quit);
         assert_eq!(table.get("/quit").unwrap().source, Source::Builtin);

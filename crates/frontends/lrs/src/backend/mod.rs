@@ -1,11 +1,10 @@
 //! Transport abstraction. The TUI talks to `dyn Backend`, never to a concrete
-//! client. Both the legacy HTTP bridge and the in-process runtime implement it.
+//! runtime. The in-process runtime is the only implementation.
 
-use lrs::protocol::{
-    CommandResult, CommandSpec, Health, ModelList, ModelSet, Provider, Registry, RegistrySet,
-    RunRequest, RunResponse, SessionMessages, SessionRow, WidgetRow,
+use protocol::{
+    CommandResult, CommandSpec, Event, Health, ModelList, ModelSet, Provider, RegistrySet,
+    RegistrySnapshot, RunRequest, RunResponse, SessionMessage, SessionRow, WidgetRow,
 };
-use lrs::protocol::Event;
 use std::sync::mpsc::Sender;
 
 #[cfg(feature = "local-runtime")]
@@ -16,7 +15,6 @@ mod local_fs;
 pub use local::LocalBackend;
 
 pub trait Backend: Send + Sync {
-    fn base(&self) -> &str;
     fn health(&self) -> Option<Health>;
     fn start_run(&self, req: &RunRequest) -> anyhow::Result<RunResponse>;
     fn models(&self) -> anyhow::Result<ModelList>;
@@ -26,45 +24,41 @@ pub trait Backend: Send + Sync {
     fn widgets(&self, session: &str) -> anyhow::Result<Vec<WidgetRow>>;
     fn commands(&self) -> anyhow::Result<Vec<CommandSpec>>;
     fn run_command(&self, name: &str, arg: &str, session: &str) -> anyhow::Result<CommandResult>;
-    fn registry(&self, cwd: &str) -> anyhow::Result<Registry>;
+    fn registry(&self, cwd: &str) -> anyhow::Result<RegistrySnapshot>;
     fn set_registry(&self, kind: &str, name: &str, state: &str, force: bool, cwd: &str) -> anyhow::Result<RegistrySet>;
-    fn reload(&self, cwd: &str) -> anyhow::Result<Registry>;
+    fn reload(&self, cwd: &str) -> anyhow::Result<RegistrySnapshot>;
     fn sessions(&self, dir: &str) -> anyhow::Result<Vec<SessionRow>>;
-    fn session(&self, id: &str) -> anyhow::Result<SessionMessages>;
+    fn session(&self, id: &str) -> anyhow::Result<Vec<SessionMessage>>;
     fn cancel(&self, job_id: &str) -> anyhow::Result<()>;
     fn steer(&self, job_id: &str, text: &str) -> anyhow::Result<()>;
     /// Blocking: forward events until the job ends or the receiver is dropped.
     fn stream_events(&self, job_id: &str, tx: Sender<Event>) -> anyhow::Result<()>;
 }
 
-/// Legacy bridge to the Python `serve` process. Enabled by `legacy-http`.
-#[cfg(feature = "legacy-http")]
-pub struct HttpBackend(pub crate::net::Client);
+/// A backend that answers every call with an error or an empty value. Tests of
+/// the App that never reach the backend use it.
+#[cfg(test)]
+pub struct NullBackend;
 
-#[cfg(feature = "legacy-http")]
-impl Backend for HttpBackend {
-    fn base(&self) -> &str { self.0.base() }
-    fn health(&self) -> Option<Health> { self.0.health() }
-    fn start_run(&self, req: &RunRequest) -> anyhow::Result<RunResponse> { Ok(self.0.start_run(req)?) }
-    fn models(&self) -> anyhow::Result<ModelList> { Ok(self.0.models()?) }
-    fn providers(&self) -> anyhow::Result<Vec<Provider>> { Ok(self.0.providers()?) }
-    fn set_model(&self, ref_: &str) -> anyhow::Result<ModelSet> { Ok(self.0.set_model(ref_)?) }
-    fn connect(&self, provider: &str, key: &str) -> anyhow::Result<()> { Ok(self.0.connect(provider, key)?) }
-    fn widgets(&self, session: &str) -> anyhow::Result<Vec<WidgetRow>> { Ok(self.0.widgets(session)?) }
-    fn commands(&self) -> anyhow::Result<Vec<CommandSpec>> { Ok(self.0.commands()?) }
-    fn run_command(&self, name: &str, arg: &str, session: &str) -> anyhow::Result<CommandResult> {
-        Ok(self.0.run_command(name, arg, session)?)
+#[cfg(test)]
+impl Backend for NullBackend {
+    fn health(&self) -> Option<Health> { None }
+    fn start_run(&self, _: &RunRequest) -> anyhow::Result<RunResponse> { anyhow::bail!("no backend in tests") }
+    fn models(&self) -> anyhow::Result<ModelList> { anyhow::bail!("no backend in tests") }
+    fn providers(&self) -> anyhow::Result<Vec<Provider>> { anyhow::bail!("no backend in tests") }
+    fn set_model(&self, _: &str) -> anyhow::Result<ModelSet> { anyhow::bail!("no backend in tests") }
+    fn connect(&self, _: &str, _: &str) -> anyhow::Result<()> { anyhow::bail!("no backend in tests") }
+    fn widgets(&self, _: &str) -> anyhow::Result<Vec<WidgetRow>> { Ok(Vec::new()) }
+    fn commands(&self) -> anyhow::Result<Vec<CommandSpec>> { Ok(Vec::new()) }
+    fn run_command(&self, _: &str, _: &str, _: &str) -> anyhow::Result<CommandResult> { anyhow::bail!("no backend in tests") }
+    fn registry(&self, _: &str) -> anyhow::Result<RegistrySnapshot> { anyhow::bail!("no backend in tests") }
+    fn set_registry(&self, _: &str, _: &str, _: &str, _: bool, _: &str) -> anyhow::Result<RegistrySet> {
+        anyhow::bail!("no backend in tests")
     }
-    fn registry(&self, cwd: &str) -> anyhow::Result<Registry> { Ok(self.0.registry(cwd)?) }
-    fn set_registry(&self, kind: &str, name: &str, state: &str, force: bool, cwd: &str) -> anyhow::Result<RegistrySet> {
-        Ok(self.0.set_registry(kind, name, state, force, cwd)?)
-    }
-    fn reload(&self, cwd: &str) -> anyhow::Result<Registry> { Ok(self.0.reload(cwd)?) }
-    fn sessions(&self, dir: &str) -> anyhow::Result<Vec<SessionRow>> { Ok(self.0.sessions(dir)?) }
-    fn session(&self, id: &str) -> anyhow::Result<SessionMessages> { Ok(self.0.session(id)?) }
-    fn cancel(&self, job_id: &str) -> anyhow::Result<()> { Ok(self.0.cancel(job_id)?) }
-    fn steer(&self, job_id: &str, text: &str) -> anyhow::Result<()> { Ok(self.0.steer(job_id, text)?) }
-    fn stream_events(&self, job_id: &str, tx: Sender<Event>) -> anyhow::Result<()> {
-        Ok(self.0.stream_events(job_id, tx)?)
-    }
+    fn reload(&self, _: &str) -> anyhow::Result<RegistrySnapshot> { anyhow::bail!("no backend in tests") }
+    fn sessions(&self, _: &str) -> anyhow::Result<Vec<SessionRow>> { Ok(Vec::new()) }
+    fn session(&self, _: &str) -> anyhow::Result<Vec<SessionMessage>> { Ok(Vec::new()) }
+    fn cancel(&self, _: &str) -> anyhow::Result<()> { Ok(()) }
+    fn steer(&self, _: &str, _: &str) -> anyhow::Result<()> { Ok(()) }
+    fn stream_events(&self, _: &str, _: Sender<Event>) -> anyhow::Result<()> { Ok(()) }
 }

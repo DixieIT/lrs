@@ -43,18 +43,10 @@ Hard rules:
 - `frontends/*` are the only composition roots.
 - `core/runtime` contains no UI, network or storage code.
 
-## Backends
+## Backend
 
-Two backends exist during the migration:
-
-- **`local` (primary)** — `runtime` runs in the same process as the TUI.
-  Feature `local-runtime`.
-- **`legacy-http` (temporary)** — talks to the Python `lele serve` over
-  HTTP/SSE, so the TUI keeps working while the Rust runtime is being filled in.
-  Enabled by default. Use `--no-spawn` to fail instead of starting a server.
-
-The HTTP adapter is a bridge, not the architecture. It will be removed once
-the Rust runtime reaches feature parity.
+The TUI runs `runtime` in its own process (`backend::LocalBackend`, feature
+`local-runtime`). It consumes the `protocol` crate's types directly.
 
 ## Running
 
@@ -67,8 +59,6 @@ Flags:
 
 | flag | |
 |---|---|
-| `--port N` | port of `lele serve` (legacy backend, default 8765) |
-| `--no-spawn` | fail instead of starting a server |
 | `-r`, `--resume` | reopen this project's last session |
 | `--debug` | trace the loop to `~/.lele/lrs.log` |
 

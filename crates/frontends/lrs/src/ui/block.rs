@@ -61,16 +61,6 @@ pub enum Block {
         title: String,
         sections: Vec<(String, Vec<String>)>,
     },
-    /// Shows the *tail* rather than the head: a sub-agent's report can run to
-    /// hundreds of lines, and while it works you want to see where it has got to,
-    /// not how it opened. ^o expands.
-    Agent {
-        /// Correlates the child's events; not displayed.
-        run_id: String,
-        label: String,
-        text: String,
-        done: bool,
-    },
 }
 
 impl Block {
@@ -79,7 +69,7 @@ impl Block {
     /// start a new block instead.
     pub fn push_text(&mut self, chunk: &str) -> bool {
         match self {
-            Block::Assistant(s) | Block::Thinking(s) | Block::Agent { text: s, .. } => {
+            Block::Assistant(s) | Block::Thinking(s) => {
                 s.push_str(chunk);
                 true
             }
@@ -110,9 +100,6 @@ impl Block {
             }
             Block::Notice { text, level } => render_notice(text, *level, theme),
             Block::Banner { title, sections } => render_banner(title, sections, theme, width),
-            Block::Agent { label, text, done, .. } => {
-                render_agent(label, text, *done, expand_all, theme, width)
-            }
         }
     }
 }
@@ -248,79 +235,6 @@ pub fn elapsed(d: std::time::Duration) -> String {
         let whole = d.as_secs();
         format!("{}m {:02}s", whole / 60, whole % 60)
     }
-}
-
-/// Tail lines kept for a sub-agent while collapsed. Larger than a tool's preview:
-/// a sub-agent's report is the substance of the turn, not an aside.
-const AGENT_TAIL_LINES: usize = 10;
-
-fn render_agent(
-    label: &str,
-    text: &str,
-    done: bool,
-    expanded: bool,
-    theme: &Theme,
-    width: u16,
-) -> Vec<Line<'static>> {
-    let edge = Style::default().fg(theme.border);
-    let marker = if done { "▪" } else { "▸" };
-    let mut out = vec![Line::from(vec![
-        Span::styled(
-            format!("{marker} "),
-            Style::default().fg(if done { theme.tool } else { theme.muted }),
-        ),
-        Span::styled(
-            label.to_string(),
-            Style::default().fg(theme.tool).add_modifier(Modifier::BOLD),
-        ),
-    ])];
-
-    let body = text.trim_end();
-    if body.is_empty() {
-        return out;
-    }
-
-    // Markdown, like any other agent's output — a sub-agent's report is prose with
-    // headings, lists and paths, and showing it raw was the only place in the UI
-    // where `**bold**` leaked to the screen.
-    //
-    // Wrapped *here*, at the width left over after the gutter, because the outer
-    // pass runs after this one: a line broken later would put its continuation
-    // outside the gutter, which is what made a long paragraph look like it had
-    // escaped the block.
-    let gutter_w = GUTTER.chars().count() as u16;
-    let inner = width.saturating_sub(gutter_w).max(1);
-    let rendered = super::chat::wrap(&markdown::render(body, theme), inner);
-
-    // Keep the END, not the beginning: while it streams you want the live edge,
-    // and once finished the conclusion is what matters.
-    let skipped = if expanded {
-        0
-    } else {
-        rendered.len().saturating_sub(AGENT_TAIL_LINES)
-    };
-    if skipped > 0 {
-        out.push(Line::from(vec![
-            Span::styled(GUTTER, edge),
-            Span::styled(
-                format!("… {skipped} earlier lines (^o)"),
-                Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
-            ),
-        ]));
-    }
-    for line in &rendered[skipped..] {
-        let mut spans = vec![Span::styled(GUTTER, edge)];
-        spans.extend(line.spans.iter().cloned());
-        out.push(Line::from(spans));
-    }
-
-    // Close the block. Without it the sub-agent's last paragraph and the parent's
-    // first run together, and there is no way to tell who said what.
-    out.push(Line::from(Span::styled(
-        format!("╰{}", "─".repeat(12)),
-        edge,
-    )));
-    out
 }
 
 /// Widest the banner box is allowed to get. Past this a full-width frame stops

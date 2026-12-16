@@ -1,13 +1,11 @@
 //! lrs — a small, sidebar-free terminal frontend for lele.
 //!
-//! It is a frontend and nothing else: every decision about the conversation lives
-//! behind `lele serve`, which lrs starts for you if it isn't already running.
-//! Run it in a project directory; the working directory travels with each request,
-//! so one background server handles every repo you have open.
+//! It is a frontend: the conversation runs in the in-process runtime behind
+//! `backend::Backend`. Run it in a project directory; that directory is the only
+//! one its tools may touch.
 
 mod app;
 mod backend;
-mod net;
 mod theme;
 mod ui;
 
@@ -25,27 +23,17 @@ use std::io::{stdout, Stdout};
 
 pub type Terminal = ratatui::Terminal<CrosstermBackend<Stdout>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BackendKind { Local, Http }
-
 struct Args {
-    port: u16,
-    spawn: bool,
     resume: bool,
     debug: bool,
-    backend: BackendKind,
-    /// Tool executor for the local backend; `None` uses the configured one.
+    /// Tool executor; `None` uses the configured one.
     executor: Option<String>,
 }
 
 /// `Ok(None)` means we printed help and should exit cleanly.
 fn parse_args() -> Result<Option<Args>> {
-    let default_port: u16 = 8765;
-    let mut port = app::config::load().port.unwrap_or(default_port);
-    let mut spawn = true;
     let mut resume = false;
     let mut debug = false;
-    let mut backend = if cfg!(feature = "local-runtime") { BackendKind::Local } else { BackendKind::Http };
     let mut executor = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -53,30 +41,17 @@ fn parse_args() -> Result<Option<Args>> {
             "-h" | "--help" => {
                 println!(
                     "lrs — terminal frontend for lele\n\n\
-                     usage: lrs [-r] [--port N] [--no-spawn] [--backend http|local] [--executor native|ptc] [--debug]\n\n\
+                     usage: lrs [-r] [--executor native|ptc] [--debug]\n\n\
                      \x20 -r, --resume     reopen this project's last session\n\
-                     \x20 --port N         port of `lele serve` (default {})\n\
-                     \x20 --no-spawn       fail instead of starting a server\n\
-                     \x20 --backend NAME   http (legacy) or local (in-process)\n\
-                     \x20 --executor NAME  local tool executor: ptc (code mode, default) or native;\n\
+                     \x20 --executor NAME  tool executor: ptc (code mode, default) or native;\n\
                      \x20                  override the default with runtime.executor in ~/.lele/lrs-store.toml\n\
                      \x20 --debug          trace the loop to ~/.lele/lrs.log\n\n\
-                     themes live in ~/.lele/themes/<name>.toml — switch with /theme",
-                    default_port
+                     themes live in ~/.lele/themes/<name>.toml — switch with /theme"
                 );
                 return Ok(None);
             }
             "-r" | "--resume" => resume = true,
-            "--no-spawn" => spawn = false,
             "--debug" => debug = true,
-            "--backend" => {
-                let value = it.next().context("--backend needs http or local")?;
-                backend = match value.as_str() {
-                    "http" => BackendKind::Http,
-                    "local" => BackendKind::Local,
-                    other => anyhow::bail!("unknown backend {other:?} — use http or local"),
-                };
-            }
             "--executor" => {
                 let value = it.next().context("--executor needs native or ptc")?;
                 if value != "native" && value != "ptc" {
@@ -84,17 +59,10 @@ fn parse_args() -> Result<Option<Args>> {
                 }
                 executor = Some(value);
             }
-            "--port" => {
-                port = it
-                    .next()
-                    .context("--port needs a number")?
-                    .parse()
-                    .context("--port must be a number")?;
-            }
             other => anyhow::bail!("unknown argument {other:?} — try --help"),
         }
     }
-    Ok(Some(Args { port, spawn, resume, debug, backend, executor }))
+    Ok(Some(Args { resume, debug, executor }))
 }
 
 fn main() -> Result<()> {
@@ -111,45 +79,25 @@ fn main() -> Result<()> {
 
     // Connect before touching the terminal: if this fails the error belongs on a
     // normal console, not smeared across a half-initialised alternate screen.
-    if args.backend == BackendKind::Http && args.executor.is_some() {
-        anyhow::bail!("--executor applies to the local backend only; the server picks its own");
-    }
-    match args.backend {
-        BackendKind::Local => eprintln!("lrs: starting in-process runtime…"),
-        BackendKind::Http => eprintln!("lrs: connecting to lele serve on port {}…", args.port),
-    }
-    let (backend, spawned): (std::sync::Arc<dyn backend::Backend>, bool) = match args.backend {
-        BackendKind::Local => {
-            #[cfg(feature = "local-runtime")]
-            {
-                let home = std::path::PathBuf::from(std::env::var_os("LELE_HOME").unwrap_or_else(|| {
-                    dirs::home_dir().unwrap_or_default().join(".lele").into_os_string()
-                }));
-                let project = std::env::current_dir().context("reading the working directory")?;
-                let local = backend::LocalBackend::new(&home, &project, args.executor.as_deref())?;
-                (std::sync::Arc::new(local), false)
-            }
-            #[cfg(not(feature = "local-runtime"))]
-            {
-                anyhow::bail!("local backend requires --features local-runtime");
-            }
+    eprintln!("lrs: starting in-process runtime…");
+    let backend: std::sync::Arc<dyn backend::Backend> = {
+        #[cfg(feature = "local-runtime")]
+        {
+            let home = std::path::PathBuf::from(std::env::var_os("LELE_HOME").unwrap_or_else(|| {
+                dirs::home_dir().unwrap_or_default().join(".lele").into_os_string()
+            }));
+            let project = std::env::current_dir().context("reading the working directory")?;
+            std::sync::Arc::new(backend::LocalBackend::new(&home, &project, args.executor.as_deref())?)
         }
-        BackendKind::Http => {
-            #[cfg(feature = "legacy-http")]
-            {
-                let (client, spawned) = net::ensure_server(args.port, args.spawn)?;
-                (std::sync::Arc::new(backend::HttpBackend(client)), spawned)
-            }
-            #[cfg(not(feature = "legacy-http"))]
-            {
-                anyhow::bail!("http backend requires --features legacy-http");
-            }
+        #[cfg(not(feature = "local-runtime"))]
+        {
+            anyhow::bail!("lrs needs the local-runtime feature");
         }
     };
     let health = backend.health().unwrap_or_default();
 
     let mut term = setup()?;
-    let mut application = app::App::new(backend, spawned, health);
+    let mut application = app::App::new(backend, health);
     // Both are network reads on their own threads, so they overlap with the first
     // frame instead of delaying it.
     application.fetch_catalog();

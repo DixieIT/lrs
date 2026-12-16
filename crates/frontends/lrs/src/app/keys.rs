@@ -607,10 +607,9 @@ fn complete_menu(app: &mut App) {
 pub(crate) mod tests {
     use super::*;
     use crate::app::tests::health_fixture;
-    use crate::net::Client;
 
     fn app() -> App {
-        App::new(std::sync::Arc::new(crate::backend::HttpBackend(Client::new(1))), false, health_fixture())
+        App::new(std::sync::Arc::new(crate::backend::NullBackend), health_fixture())
     }
 
     fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {

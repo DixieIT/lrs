@@ -12,8 +12,6 @@ pub struct Config {
     /// Theme name; absent means the built-in default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Status::is_default")]
     pub status: Status,
 }
@@ -114,11 +112,10 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let c = Config { theme: Some("gruvbox-dark".into()), port: Some(9000), ..Default::default() };
+        let c = Config { theme: Some("gruvbox-dark".into()), ..Default::default() };
         let s = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back.theme, c.theme);
-        assert_eq!(back.port, c.port);
     }
 
     #[test]

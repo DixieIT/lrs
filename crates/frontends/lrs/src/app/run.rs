@@ -4,7 +4,7 @@
 //! "was it asked to stop"), and a command a fourth. Each is one `Option` now:
 //! there is either a whole turn or none.
 
-use lrs::protocol::Event;
+use protocol::Event;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;

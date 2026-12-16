@@ -5,7 +5,7 @@
 //! event loop redraws every 30ms. Each runs on its own thread and posts one of
 //! these back; [`super::App::pump`] drains them between frames.
 
-use lrs::protocol::{CommandResult, CommandSpec, ModelSet, Provider, WidgetRow};
+use protocol::{CommandResult, CommandSpec, ModelSet, Provider, RegistrySnapshot, WidgetRow};
 use crate::ui::block::Block;
 
 pub enum Side {
@@ -46,14 +46,14 @@ pub enum Side {
         result: Result<CommandResult, String>,
     },
     /// The plugin/extension list.
-    Registry(Result<lrs::protocol::Registry, String>),
+    Registry(Result<RegistrySnapshot, String>),
     /// Confirmation that one was enabled or disabled.
     RegistrySet(Result<String, String>),
     /// The state after a reload.
-    Reloaded(Result<lrs::protocol::Registry, String>),
+    Reloaded(Result<RegistrySnapshot, String>),
     /// The project's file list, for `@path` completion.
     Files(Vec<String>),
-    /// A mid-turn message reached the server's steering queue, or didn't.
+    /// A steer was handed to the running job, or was not.
     Steered(Result<(), String>),
     /// A selection reached the clipboard: how much, or why not.
     Copied(Result<usize, String>),
