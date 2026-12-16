@@ -2,8 +2,9 @@
 //! runtime. The in-process runtime is the only implementation.
 
 use protocol::{
-    CommandResult, CommandSpec, Event, Health, ModelList, ModelSet, Provider, RegistrySet,
-    RegistrySnapshot, RunRequest, RunResponse, SessionMessage, SessionRow, WidgetRow,
+    CommandResult, CommandSpec, Event, Health, JobId, ModelList, ModelSet, Provider,
+    RegistryKind, RegistrySet, RegistrySnapshot, RegistryState, RunRequest, RunResponse,
+    SessionId, SessionMessage, SessionRow, WidgetRow,
 };
 use std::sync::mpsc::Sender;
 
@@ -21,18 +22,19 @@ pub trait Backend: Send + Sync {
     fn providers(&self) -> anyhow::Result<Vec<Provider>>;
     fn set_model(&self, ref_: &str) -> anyhow::Result<ModelSet>;
     fn connect(&self, provider: &str, key: &str) -> anyhow::Result<()>;
-    fn widgets(&self, session: &str) -> anyhow::Result<Vec<WidgetRow>>;
+    fn widgets(&self, session: &SessionId) -> anyhow::Result<Vec<WidgetRow>>;
     fn commands(&self) -> anyhow::Result<Vec<CommandSpec>>;
-    fn run_command(&self, name: &str, arg: &str, session: &str) -> anyhow::Result<CommandResult>;
+    /// `session` is `None` for a command run outside any conversation.
+    fn run_command(&self, name: &str, arg: &str, session: Option<&SessionId>) -> anyhow::Result<CommandResult>;
     fn registry(&self, cwd: &str) -> anyhow::Result<RegistrySnapshot>;
-    fn set_registry(&self, kind: &str, name: &str, state: &str, force: bool, cwd: &str) -> anyhow::Result<RegistrySet>;
+    fn set_registry(&self, kind: RegistryKind, name: &str, state: RegistryState, force: bool, cwd: &str) -> anyhow::Result<RegistrySet>;
     fn reload(&self, cwd: &str) -> anyhow::Result<RegistrySnapshot>;
     fn sessions(&self, dir: &str) -> anyhow::Result<Vec<SessionRow>>;
-    fn session(&self, id: &str) -> anyhow::Result<Vec<SessionMessage>>;
-    fn cancel(&self, job_id: &str) -> anyhow::Result<()>;
-    fn steer(&self, job_id: &str, text: &str) -> anyhow::Result<()>;
+    fn session(&self, id: &SessionId) -> anyhow::Result<Vec<SessionMessage>>;
+    fn cancel(&self, job_id: &JobId) -> anyhow::Result<()>;
+    fn steer(&self, job_id: &JobId, text: &str) -> anyhow::Result<()>;
     /// Blocking: forward events until the job ends or the receiver is dropped.
-    fn stream_events(&self, job_id: &str, tx: Sender<Event>) -> anyhow::Result<()>;
+    fn stream_events(&self, job_id: &JobId, tx: Sender<Event>) -> anyhow::Result<()>;
 }
 
 /// A backend that answers every call with an error or an empty value. Tests of
@@ -48,17 +50,17 @@ impl Backend for NullBackend {
     fn providers(&self) -> anyhow::Result<Vec<Provider>> { anyhow::bail!("no backend in tests") }
     fn set_model(&self, _: &str) -> anyhow::Result<ModelSet> { anyhow::bail!("no backend in tests") }
     fn connect(&self, _: &str, _: &str) -> anyhow::Result<()> { anyhow::bail!("no backend in tests") }
-    fn widgets(&self, _: &str) -> anyhow::Result<Vec<WidgetRow>> { Ok(Vec::new()) }
+    fn widgets(&self, _: &SessionId) -> anyhow::Result<Vec<WidgetRow>> { Ok(Vec::new()) }
     fn commands(&self) -> anyhow::Result<Vec<CommandSpec>> { Ok(Vec::new()) }
-    fn run_command(&self, _: &str, _: &str, _: &str) -> anyhow::Result<CommandResult> { anyhow::bail!("no backend in tests") }
+    fn run_command(&self, _: &str, _: &str, _: Option<&SessionId>) -> anyhow::Result<CommandResult> { anyhow::bail!("no backend in tests") }
     fn registry(&self, _: &str) -> anyhow::Result<RegistrySnapshot> { anyhow::bail!("no backend in tests") }
-    fn set_registry(&self, _: &str, _: &str, _: &str, _: bool, _: &str) -> anyhow::Result<RegistrySet> {
+    fn set_registry(&self, _: RegistryKind, _: &str, _: RegistryState, _: bool, _: &str) -> anyhow::Result<RegistrySet> {
         anyhow::bail!("no backend in tests")
     }
     fn reload(&self, _: &str) -> anyhow::Result<RegistrySnapshot> { anyhow::bail!("no backend in tests") }
     fn sessions(&self, _: &str) -> anyhow::Result<Vec<SessionRow>> { Ok(Vec::new()) }
-    fn session(&self, _: &str) -> anyhow::Result<Vec<SessionMessage>> { Ok(Vec::new()) }
-    fn cancel(&self, _: &str) -> anyhow::Result<()> { Ok(()) }
-    fn steer(&self, _: &str, _: &str) -> anyhow::Result<()> { Ok(()) }
-    fn stream_events(&self, _: &str, _: Sender<Event>) -> anyhow::Result<()> { Ok(()) }
+    fn session(&self, _: &SessionId) -> anyhow::Result<Vec<SessionMessage>> { Ok(Vec::new()) }
+    fn cancel(&self, _: &JobId) -> anyhow::Result<()> { Ok(()) }
+    fn steer(&self, _: &JobId, _: &str) -> anyhow::Result<()> { Ok(()) }
+    fn stream_events(&self, _: &JobId, _: Sender<Event>) -> anyhow::Result<()> { Ok(()) }
 }

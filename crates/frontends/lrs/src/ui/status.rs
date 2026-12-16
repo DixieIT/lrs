@@ -16,7 +16,8 @@ use crate::theme::Theme;
 pub struct Status {
     pub cwd: String,
     pub model: String,
-    pub effort: String,
+    /// `None` hides the segment: no effort set, or `off`.
+    pub effort: Option<protocol::Effort>,
     /// Tokens in the last request's context window, 0 before the first reply.
     pub context: u64,
     /// Auto-compact threshold. 0 means the server couldn't resolve one, so the
@@ -65,8 +66,8 @@ pub fn line(s: &Status, theme: &Theme) -> Line<'static> {
         "native" => parts.push(vec![Span::styled("native tools".to_string(), Style::default().fg(theme.muted))]),
         _ => {}
     }
-    if !s.effort.is_empty() {
-        parts.push(seg("effort", s.effort.clone(), theme));
+    if let Some(effort) = s.effort {
+        parts.push(seg("effort", effort.to_string(), theme));
     }
     if s.context > 0 && !s.hide_context {
         // Colour by pressure, so approaching auto-compact is visible without
@@ -150,7 +151,7 @@ mod tests {
         let s = Status {
             cwd: "lele".into(),
             model: "opus".into(),
-            effort: "high".into(),
+            effort: Some(protocol::Effort::High),
             ..Default::default()
         };
         assert_eq!(text(&s), "lele · opus · effort high");

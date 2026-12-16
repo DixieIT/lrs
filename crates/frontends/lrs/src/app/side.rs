@@ -5,7 +5,7 @@
 //! event loop redraws every 30ms. Each runs on its own thread and posts one of
 //! these back; [`super::App::pump`] drains them between frames.
 
-use protocol::{CommandResult, CommandSpec, ModelSet, Provider, RegistrySnapshot, WidgetRow};
+use protocol::{CommandResult, CommandSpec, ModelSet, Provider, RegistrySnapshot, SessionId, WidgetRow};
 use crate::ui::block::Block;
 
 pub enum Side {
@@ -25,7 +25,8 @@ pub enum Side {
     /// A past session, replayed into transcript blocks off-thread.
     Resumed {
         blocks: Vec<Block>,
-        session_id: String,
+        /// `None` when the read failed.
+        session_id: Option<SessionId>,
         /// Ready-made line for the transcript, so the summary is computed where
         /// the session is still in hand.
         summary: String,

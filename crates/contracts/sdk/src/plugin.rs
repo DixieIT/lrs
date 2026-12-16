@@ -17,7 +17,7 @@ use std::sync::Arc;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RegistrationDecl {
     Service { name: String },
     Tool { name: String },
@@ -32,6 +32,7 @@ pub enum RegistrationDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolverManifest {
     pub id: String,
     pub name: String,

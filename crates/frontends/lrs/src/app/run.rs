@@ -4,7 +4,7 @@
 //! "was it asked to stop"), and a command a fourth. Each is one `Option` now:
 //! there is either a whole turn or none.
 
-use protocol::Event;
+use protocol::{Event, JobId};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// A turn on the backend: its job, the events it streams, and whether it has been
 /// asked to stop and has not ended yet.
 pub struct Turn {
-    pub job_id: String,
+    pub job_id: JobId,
     pub events: Receiver<Event>,
     pub stopping: bool,
 }

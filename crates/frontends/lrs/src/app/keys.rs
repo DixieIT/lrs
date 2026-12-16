@@ -1367,7 +1367,7 @@ pub(crate) mod tests {
         }
         press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
         assert!(!a.overlay_open());
-        assert_eq!(a.status.effort, "high");
+        assert_eq!(a.status.effort, Some(protocol::Effort::High));
     }
 
     #[test]

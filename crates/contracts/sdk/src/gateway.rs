@@ -1,10 +1,11 @@
 //! Resolves providers, validates credentials and streams model chunks.
 
 use crate::{Error, Result};
-use protocol::SessionMessage;
+use protocol::{SessionMessage, ToolCallId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderInfo {
     pub id: String,
     pub name: String,
@@ -14,6 +15,7 @@ pub struct ProviderInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelInfo {
     pub id: String,
     pub provider: String,
@@ -26,7 +28,7 @@ pub enum Chunk {
     TextDelta(String),
     Thinking(String),
     ToolCallChunk {
-        id: String,
+        id: ToolCallId,
         name: Option<String>,
         arguments_delta: String,
     },

@@ -2,7 +2,7 @@
 //! after the process ends. For tests and throwaway runs.
 
 use crate::{new_session_id, now_ms, title_of};
-use protocol::{Role, SessionMessage, SessionRow};
+use protocol::{Role, SessionId, SessionMessage, SessionRow};
 use sdk::{Error, Result, SessionStore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +10,7 @@ use std::sync::RwLock;
 
 #[derive(Default)]
 pub struct InMemorySessionStore {
-    sessions: RwLock<HashMap<String, (SessionRow, Vec<SessionMessage>)>>,
+    sessions: RwLock<HashMap<SessionId, (SessionRow, Vec<SessionMessage>)>>,
     next_message: AtomicU64,
 }
 
@@ -77,8 +77,8 @@ mod tests {
         let store = InMemorySessionStore::default();
         assert!(store.push("missing", Role::User, "hi".into()).is_err());
         let row = store.create(".").unwrap();
-        store.push(&row.id, Role::User, "hi".into()).unwrap();
-        assert_eq!(store.history(&row.id).unwrap().len(), 1);
+        store.push(row.id.as_str(), Role::User, "hi".into()).unwrap();
+        assert_eq!(store.history(row.id.as_str()).unwrap().len(), 1);
     }
 
     #[test]
@@ -86,14 +86,14 @@ mod tests {
         let store = InMemorySessionStore::default();
         let row = store.create(".").unwrap();
         let call = protocol::ToolCall { id: "call_a".into(), name: "bash".into(), arguments: "{}".into() };
-        store.append(&row.id, SessionMessage {
+        store.append(row.id.as_str(), SessionMessage {
             id: String::new(), role: Role::Assistant, content: String::new(), created_at: 0,
             tool_calls: vec![call.clone()],
         }).unwrap();
-        store.append(&row.id, SessionMessage {
+        store.append(row.id.as_str(), SessionMessage {
             id: "call_a".into(), role: Role::Tool, content: "ok".into(), created_at: 0, tool_calls: vec![],
         }).unwrap();
-        let history = store.history(&row.id).unwrap();
+        let history = store.history(row.id.as_str()).unwrap();
         assert!(history[0].id.starts_with("m-"), "an assistant message gets an id");
         assert_eq!(history[0].tool_calls, [call]);
         assert_eq!(history[1].id, "call_a", "a tool result keeps the id of its call");
@@ -103,8 +103,8 @@ mod tests {
     fn the_row_tracks_title_count_and_order() {
         let store = InMemorySessionStore::default();
         let first = store.create("/p").unwrap();
-        store.push(&first.id, Role::User, "fix the parser\nplease".into()).unwrap();
-        store.push(&first.id, Role::User, "and the lexer".into()).unwrap();
+        store.push(first.id.as_str(), Role::User, "fix the parser\nplease".into()).unwrap();
+        store.push(first.id.as_str(), Role::User, "and the lexer".into()).unwrap();
         let rows = store.list(Some("/p")).unwrap();
         assert_eq!(rows[0].title.as_deref(), Some("fix the parser"), "the first user message names it");
         assert_eq!(rows[0].message_count, 2);

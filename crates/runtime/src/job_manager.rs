@@ -2,7 +2,7 @@
 
 use crate::Registry;
 use sdk::SessionStore;
-use protocol::{Event, Role};
+use protocol::{Effort, Event, JobId, Role, SessionId};
 use sdk::{Error, EventSink, FsPort, Result, ToolContext, TurnControl, TurnContext};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -151,8 +151,8 @@ pub struct JobManager {
     registry: Arc<Registry>,
     sessions: Arc<dyn SessionStore>,
     events: Arc<EventBus>,
-    job_events: Arc<RwLock<HashMap<String, Arc<EventBus>>>>,
-    controls: Arc<RwLock<HashMap<String, TurnController>>>,
+    job_events: Arc<RwLock<HashMap<JobId, Arc<EventBus>>>>,
+    controls: Arc<RwLock<HashMap<JobId, TurnController>>>,
     next_job_id: AtomicU64,
     fs: Arc<dyn FsPort>,
     /// Service key of the executor every new turn uses.
@@ -268,8 +268,8 @@ impl JobManager {
         cwd: &str,
         text: &str,
         model: Option<&str>,
-        effort: Option<&str>,
-    ) -> Result<String> {
+        effort: Option<Effort>,
+    ) -> Result<JobId> {
         // Resolve every port before persisting the prompt, so a misconfigured
         // runtime fails the request instead of leaving an unanswered message.
         let runner = self.registry.active_runner()
@@ -287,7 +287,7 @@ impl JobManager {
 
         let tools = self.registry.tools();
         let history = self.model_history(session_id, cwd)?;
-        let job_id = format!("j-{}", self.next_job_id.fetch_add(1, Ordering::SeqCst));
+        let job_id = JobId::new(format!("j-{}", self.next_job_id.fetch_add(1, Ordering::SeqCst)));
         let controller = TurnController::default();
 
         let cancellation = controller.cancellation();
@@ -301,10 +301,9 @@ impl JobManager {
         let job_bus = EventBus::shared(true);
         self.job_events.write().unwrap().insert(job_id.clone(), job_bus.clone());
 
-        let session_id_owned = session_id.to_string();
+        let session_id_owned = SessionId::new(session_id);
         let cwd_owned = cwd.to_string();
         let model_owned = model.map(str::to_string);
-        let effort_owned = effort.map(str::to_string);
         let events = JobSink { job: job_bus, all: self.events.clone() };
         let jid = job_id.clone();
         let controls = self.controls.clone();
@@ -313,13 +312,13 @@ impl JobManager {
         std::thread::spawn(move || {
             let tool_refs: Vec<&dyn sdk::Tool> = tools.iter().map(|t| t.as_ref()).collect();
             let ctx = TurnContext {
-                session_id: &session_id_owned,
+                session_id: session_id_owned.as_str(),
                 cwd: &cwd_owned,
                 history: &history,
                 gateway: gateway.as_ref(),
                 tools: &tool_refs,
                 model: model_owned.as_deref(),
-                effort: effort_owned.as_deref(),
+                effort,
                 controller: controller.handle(),
                 executor: executor.as_ref(),
                 permission: permission.as_ref(),
@@ -328,7 +327,7 @@ impl JobManager {
             };
 
             // Wrapper sink: persist assistant text before forwarding every event.
-            let recorder = RecordingSink::new(&events, &session_id_owned, sessions.as_ref());
+            let recorder = RecordingSink::new(&events, session_id_owned.as_str(), sessions.as_ref());
             let outcome = runner.run(&ctx, &recorder);
             let outcome = outcome.and(recorder.flush());
             // The controller goes before the terminal event, so a frontend
@@ -399,7 +398,7 @@ mod tests {
     /// Minimal in-memory session store for runtime tests.
     #[derive(Default)]
     struct TestSessions {
-        rows: Mutex<std::collections::HashMap<String, (protocol::SessionRow, Vec<protocol::SessionMessage>)>>,
+        rows: Mutex<std::collections::HashMap<SessionId, (protocol::SessionRow, Vec<protocol::SessionMessage>)>>,
     }
     impl SessionStore for TestSessions {
         fn create(&self, cwd: &str) -> Result<protocol::SessionRow> {
@@ -573,7 +572,7 @@ mod tests {
         let id = jobs.start_run("s-0", ".", "user prompt", None, None).unwrap();
         // Wait for the job thread to unwind.
         for _ in 0..200 {
-            if jobs.control(&id).is_none() { break; }
+            if jobs.control(id.as_str()).is_none() { break; }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let messages = sessions.history("s-0").unwrap();
@@ -596,16 +595,16 @@ mod tests {
         }
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        let sub = jobs.job_events(&second).unwrap()
+        let sub = jobs.job_events(second.as_str()).unwrap()
             .subscribe(move |e| sink.lock().unwrap().push(e));
         drop(sub);
-        let finished: Vec<String> = seen.lock().unwrap().iter().filter_map(|e| match e {
+        let finished: Vec<JobId> = seen.lock().unwrap().iter().filter_map(|e| match e {
             Event::JobFinished { job_id, .. } => Some(job_id.clone()),
             _ => None,
         }).collect();
         assert_eq!(finished, vec![second.clone()]);
-        jobs.forget(&first);
-        assert!(jobs.job_events(&first).is_none());
+        jobs.forget(first.as_str());
+        assert!(jobs.job_events(first.as_str()).is_none());
     }
 
     #[test]
@@ -676,12 +675,12 @@ mod tests {
         };
         let (jobs, _) = fixture(runner);
         let id = jobs.start_run("s-0", ".", "hi", None, None).unwrap();
-        assert!(jobs.control(&id).is_some());
+        assert!(jobs.control(id.as_str()).is_some());
         for _ in 0..200 {
-            if jobs.control(&id).is_none() { break; }
+            if jobs.control(id.as_str()).is_none() { break; }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(jobs.control(&id).is_none());
+        assert!(jobs.control(id.as_str()).is_none());
         assert_eq!(jobs.active_jobs(), 0);
     }
 
@@ -707,7 +706,7 @@ mod tests {
         let first = jobs.start_run("s-0", ".", "a", None, None).unwrap();
         let second = jobs.start_run("s-0", ".", "b", None, None).unwrap();
         assert_ne!(first, second);
-        assert!(first.starts_with("j-"));
+        assert!(first.as_str().starts_with("j-"));
         assert!(tc_ctrl.cancellation().load(Ordering::SeqCst));
         assert_eq!(tc_ctrl.handle().take_steers(), vec!["mid-turn"]);
     }

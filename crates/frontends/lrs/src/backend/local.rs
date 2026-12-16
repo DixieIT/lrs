@@ -3,8 +3,9 @@
 
 use super::Backend;
 use protocol::{
-    CommandResult, CommandSpec, Event, Health, ModelList, ModelSet, Provider, RegistryEntry,
-    RegistrySet, RegistrySnapshot, RunRequest, RunResponse, SessionMessage, SessionRow, WidgetRow,
+    CommandResult, CommandSpec, Event, Health, JobId, ModelList, ModelSet, Provider, RegistryEntry,
+    RegistryKind, RegistrySet, RegistrySnapshot, RegistryState, RunRequest, RunResponse,
+    SessionId, SessionMessage, SessionRow, WidgetRow,
 };
 use anyhow::{anyhow, Context, Result};
 use runtime::{Runtime, RuntimeBuilder};
@@ -56,7 +57,7 @@ pub struct LocalBackend {
     runtime: Runtime,
     sessions: Arc<dyn SessionStore>,
     store: Arc<FileStore>,
-    controllers: RwLock<HashMap<String, runtime::TurnController>>,
+    controllers: RwLock<HashMap<JobId, runtime::TurnController>>,
     /// The project directory as the TUI names it, so commands see the same
     /// working directory a turn does.
     project: String,
@@ -134,7 +135,7 @@ impl Backend for LocalBackend {
             plugins: self.runtime.plugin_manifests().iter().map(|m| m.name.clone()).collect(),
             extensions: vec![],
             skills: vec![],
-            executor: self.runtime.jobs.executor().map(|(key, _)| key).unwrap_or_default(),
+            executor: self.runtime.jobs.executor().ok().map(|(key, _)| key),
         })
     }
 
@@ -142,25 +143,24 @@ impl Backend for LocalBackend {
         if !req.images.is_empty() {
             anyhow::bail!("the local runtime accepts text prompts only");
         }
-        // An empty session id starts a new conversation, and the answer hands its
+        // No session id starts a new conversation, and the answer hands its
         // id back so the next prompt continues the same one.
-        let session_id = if req.session_id.is_empty() {
-            self.sessions.create(&req.cwd).map_err(|e| anyhow!(e.to_string()))?.id
-        } else {
-            req.session_id.clone()
+        let session_id = match &req.session_id {
+            Some(id) => id.clone(),
+            None => self.sessions.create(&req.cwd).map_err(|e| anyhow!(e.to_string()))?.id,
         };
-        let id = self.runtime.jobs.start_run(
-            &session_id,
+        let job_id = self.runtime.jobs.start_run(
+            session_id.as_str(),
             &req.cwd,
             &req.text,
             req.model.as_deref(),
-            req.effort.as_deref(),
+            req.effort,
         )?;
         // A fast job may already be over; then there is nothing left to steer.
-        if let Some(controller) = self.runtime.jobs.control(&id) {
-            self.controllers.write().unwrap().insert(id.clone(), controller);
+        if let Some(controller) = self.runtime.jobs.control(job_id.as_str()) {
+            self.controllers.write().unwrap().insert(job_id.clone(), controller);
         }
-        Ok(RunResponse { session_id, job_id: id })
+        Ok(RunResponse { session_id, job_id })
     }
 
     fn models(&self) -> Result<ModelList> {
@@ -197,8 +197,8 @@ impl Backend for LocalBackend {
         self.gateway()?.connect_shared(provider, key).map_err(|e| anyhow!(e.to_string()))
     }
 
-    fn widgets(&self, session: &str) -> Result<Vec<WidgetRow>> {
-        Ok(self.runtime.widgets.for_session(session))
+    fn widgets(&self, session: &SessionId) -> Result<Vec<WidgetRow>> {
+        Ok(self.runtime.widgets.for_session(session.as_str()))
     }
 
     /// The TUI looks commands up by their slash form (`/model`), so every
@@ -209,7 +209,8 @@ impl Backend for LocalBackend {
             .collect())
     }
 
-    fn run_command(&self, name: &str, arg: &str, session: &str) -> Result<CommandResult> {
+    fn run_command(&self, name: &str, arg: &str, session: Option<&SessionId>) -> Result<CommandResult> {
+        let session = session.map_or("", SessionId::as_str);
         self.runtime.commands.run_command(name.trim_start_matches('/'), arg, session, &self.project)
             .map_err(|e| anyhow!(e.to_string()))
     }
@@ -217,15 +218,15 @@ impl Backend for LocalBackend {
     fn registry(&self, _cwd: &str) -> Result<RegistrySnapshot> {
         Ok(RegistrySnapshot {
             plugins: self.runtime.plugin_manifests().into_iter().map(|m| RegistryEntry {
-                name: m.name, path: String::new(), state: "active".into(), live: true,
+                name: m.name, path: String::new(), state: RegistryState::Active, live: true,
             }).collect(),
             extensions: vec![],
             error: None,
         })
     }
 
-    fn set_registry(&self, _kind: &str, _name: &str, _state: &str, _force: bool, _cwd: &str) -> Result<RegistrySet> {
-        Ok(RegistrySet::default())
+    fn set_registry(&self, _kind: RegistryKind, name: &str, state: RegistryState, _force: bool, _cwd: &str) -> Result<RegistrySet> {
+        Ok(RegistrySet { message: String::new(), name: name.into(), state })
     }
 
     fn reload(&self, cwd: &str) -> Result<RegistrySnapshot> { self.registry(cwd) }
@@ -234,22 +235,22 @@ impl Backend for LocalBackend {
         self.sessions.list(Some(dir)).map_err(|e| anyhow!(e.to_string()))
     }
 
-    fn session(&self, id: &str) -> Result<Vec<SessionMessage>> {
-        self.sessions.history(id).map_err(|e| anyhow!(e.to_string()))
+    fn session(&self, id: &SessionId) -> Result<Vec<SessionMessage>> {
+        self.sessions.history(id.as_str()).map_err(|e| anyhow!(e.to_string()))
     }
 
-    fn cancel(&self, job_id: &str) -> Result<()> {
+    fn cancel(&self, job_id: &JobId) -> Result<()> {
         if let Some(c) = self.controllers.read().unwrap().get(job_id) { c.cancel(); }
         Ok(())
     }
 
-    fn steer(&self, job_id: &str, text: &str) -> Result<()> {
+    fn steer(&self, job_id: &JobId, text: &str) -> Result<()> {
         if let Some(c) = self.controllers.read().unwrap().get(job_id) { c.steer(text.into()); }
         Ok(())
     }
 
-    fn stream_events(&self, job_id: &str, tx: Sender<Event>) -> Result<()> {
-        let bus = self.runtime.jobs.job_events(job_id)
+    fn stream_events(&self, job_id: &JobId, tx: Sender<Event>) -> Result<()> {
+        let bus = self.runtime.jobs.job_events(job_id.as_str())
             .ok_or_else(|| anyhow!("unknown job {job_id}"))?;
         let (raw_tx, raw_rx) = std::sync::mpsc::channel();
         // RAII: unsubscribed when this function returns. Earlier events of
@@ -270,7 +271,7 @@ impl Backend for LocalBackend {
         }
         drop(subscription);
         self.controllers.write().unwrap().remove(job_id);
-        self.runtime.jobs.forget(job_id);
+        self.runtime.jobs.forget(job_id.as_str());
         Ok(())
     }
 }
@@ -363,21 +364,21 @@ mod tests {
         // First prompt: no session yet, the backend creates one.
         let mut req = RunRequest {
             text: "ciao".into(), cwd: ".".into(),
-            session_id: String::new(), model: Some("test/model".into()),
+            session_id: None, model: Some("test/model".into()),
             effort: None, images: vec![],
         };
         let first = backend.start_run(&req).unwrap();
-        assert!(!first.session_id.is_empty());
+        assert!(!first.session_id.as_str().is_empty());
         let (tx, rx) = std::sync::mpsc::channel();
         backend.stream_events(&first.job_id, tx).unwrap();
         let events: Vec<Event> = rx.try_iter().collect();
         assert!(events.iter().any(|e| matches!(e, Event::TextDelta { text } if text == "hello")));
         assert!(matches!(events.last(), Some(Event::JobFinished { .. })));
-        assert!(backend.runtime.jobs.control(&first.job_id).is_none());
+        assert!(backend.runtime.jobs.control(first.job_id.as_str()).is_none());
 
         // Second prompt in the same session: only its own events, and the
         // conversation now holds both turns.
-        req.session_id = first.session_id.clone();
+        req.session_id = Some(first.session_id.clone());
         let second = backend.start_run(&req).unwrap();
         assert_eq!(second.session_id, first.session_id);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -396,7 +397,7 @@ mod tests {
         let backend = LocalBackend::new(&home, &project, None).unwrap();
         let req = RunRequest {
             text: "ciao".into(), cwd: ".".into(),
-            session_id: "never-created".into(), model: None,
+            session_id: Some("never-created".into()), model: None,
             effort: None, images: vec![],
         };
         assert!(backend.start_run(&req).is_err());
@@ -421,7 +422,7 @@ mod tests {
         let backend = LocalBackend::new(&home, &project, Some("ptc")).unwrap();
         let names: Vec<String> = backend.commands().unwrap().into_iter().map(|c| c.name).collect();
         assert!(names.contains(&"/context".to_string()) && names.contains(&"/model".to_string()), "{names:?}");
-        let report = lines(backend.run_command("/context", "", "").unwrap().text);
+        let report = lines(backend.run_command("/context", "", None).unwrap().text);
         assert!(report.contains(&"executor   ptc".to_string()), "{report:?}");
         assert!(report.contains(&"── system prompt".to_string()) && report.contains(&"You are Lele".to_string()), "{report:?}");
         let here = format!("Working directory: {}", project.display());
@@ -552,10 +553,10 @@ mod tests {
         let backend = LocalBackend::from_runtime(
             runtime, sessions, Arc::new(FileStore::load(std::path::PathBuf::from("unused.toml"))),
         );
-        let turn = |session: Option<String>, text: &str| -> String {
+        let turn = |session: Option<SessionId>, text: &str| -> SessionId {
             let req = RunRequest {
                 text: text.into(), cwd: project.display().to_string(),
-                session_id: session.unwrap_or_default(), model: Some("test/model".into()),
+                session_id: session, model: Some("test/model".into()),
                 effort: None, images: vec![],
             };
             let resp = backend.start_run(&req).unwrap();
@@ -595,7 +596,7 @@ mod tests {
         assert_eq!(prefix, before);
 
         // And /context shows the same trajectory.
-        let report = lines(backend.run_command("/context", "", &session).unwrap().text);
+        let report = lines(backend.run_command("/context", "", Some(&session)).unwrap().text);
         assert!(report.iter().any(|l| l == "▸ assistant · calls read_file"), "{report:?}");
         assert!(report.iter().any(|l| l == "▸ tool · answers call_1"), "{report:?}");
     }
@@ -612,7 +613,7 @@ mod tests {
             let backend = LocalBackend::new(&home, &project, Some("native")).unwrap();
             let req = RunRequest {
                 text: "come configuro il parser?".into(), cwd: cwd.clone(),
-                session_id: String::new(), model: Some("openrouter/none".into()), effort: None,
+                session_id: None, model: Some("openrouter/none".into()), effort: None,
                 images: vec![],
             };
             // No provider is configured, so the turn itself fails; the prompt
@@ -629,7 +630,7 @@ mod tests {
 
         let names: Vec<String> = reopened.commands().unwrap().into_iter().map(|c| c.name).collect();
         assert!(names.contains(&"/recall".to_string()), "{names:?}");
-        let found = lines(reopened.run_command("/recall", "parser", "").unwrap().text);
-        assert!(found.iter().any(|l| l.contains(&session_id)), "{found:?}");
+        let found = lines(reopened.run_command("/recall", "parser", None).unwrap().text);
+        assert!(found.iter().any(|l| l.contains(session_id.as_str())), "{found:?}");
     }
 }

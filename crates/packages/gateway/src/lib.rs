@@ -4,7 +4,7 @@
 //! Host dependencies (`SecretVault`, `ConfigStore`) arrive through
 //! `ctx.get(...)`; the package never imports a concrete persistence component.
 
-use protocol::{CommandResult, CommandSpec, SessionMessage};
+use protocol::{CommandResult, CommandSpec, SessionMessage, ToolCallId};
 use sdk::{
     Chunk, Config, ConfigStore, Contribution, Ctx, Disposer, Error, FunctionPlugin,
     ModelGateway, ModelInfo, PluginForm, PluginManifest, ProviderInfo, RegistrationDecl,
@@ -455,7 +455,7 @@ impl SseParser {
                             };
                             let name = call["function"]["name"].as_str().map(str::to_string);
                             let args = call["function"]["arguments"].as_str().unwrap_or_default().to_string();
-                            out.push(Ok(Chunk::ToolCallChunk { id, name, arguments_delta: args }));
+                            out.push(Ok(Chunk::ToolCallChunk { id: ToolCallId::new(id), name, arguments_delta: args }));
                         }
                     }
                     if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
@@ -888,7 +888,7 @@ mod tests {
                    data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"return 1\\\"}\"}}]}}]}\n\n\
                    data: [DONE]";
         let ids: Vec<String> = parse_sse(raw, Dialect::OpenAi).into_iter().filter_map(|c| match c {
-            Ok(Chunk::ToolCallChunk { id, .. }) => Some(id),
+            Ok(Chunk::ToolCallChunk { id, .. }) => Some(id.to_string()),
             _ => None,
         }).collect();
         assert_eq!(ids, ["call_a", "call_a", "call_b", "call_a"]);

@@ -5,7 +5,7 @@
 //! The runner never constructs a filesystem, a permission policy, a provider
 //! payload or a concrete component.
 
-use protocol::{Event, Role, SessionMessage};
+use protocol::{Event, Role, SessionMessage, ToolCallId};
 use sdk::{
     AgentRunner, Chunk, Config, Contribution, Ctx, Disposer, Error, EventSink,
     FunctionPlugin, PluginForm, PluginManifest, RegistrationDecl, ResolverManifest,
@@ -177,7 +177,7 @@ struct InFlight {
 
 #[derive(Debug, Clone, PartialEq)]
 struct ToolCall {
-    id: String,
+    id: ToolCallId,
     name: String,
     /// Raw JSON fragment accumulated across streamed chunks. Providers split
     /// arguments mid-token, so parsing must wait until the stream is finished.
@@ -352,7 +352,7 @@ impl ReactLoopAgent {
         }
         for call in std::mem::take(&mut flight.unanswered) {
             add(&mut flight.messages, sink, SessionMessage {
-                id: call.id, role: Role::Tool, content: cause.tool_result().into(),
+                id: call.id.to_string(), role: Role::Tool, content: cause.tool_result().into(),
                 created_at: 0, tool_calls: Vec::new(),
             });
         }
@@ -628,7 +628,7 @@ impl ReactLoopAgent {
                     id: call.id.clone(), output: out.content, failed: out.is_error,
                 });
                 add(&mut flight.messages, sink, SessionMessage {
-                    id: call.id.clone(), role: Role::Tool, content: for_model, created_at: 0,
+                    id: call.id.to_string(), role: Role::Tool, content: for_model, created_at: 0,
                     tool_calls: Vec::new(),
                 });
                 flight.unanswered.remove(0);
@@ -1081,7 +1081,7 @@ mod tests {
             assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0, "the turn must end after the cancel");
             let chunks: Vec<Result<Chunk>> = self.names.iter().enumerate().map(|(i, name)| {
                 Ok(Chunk::ToolCallChunk {
-                    id: format!("c{}", i + 1), name: Some((*name).into()), arguments_delta: "{}".into(),
+                    id: protocol::ToolCallId::new(format!("c{}", i + 1)), name: Some((*name).into()), arguments_delta: "{}".into(),
                 })
             }).chain(std::iter::once(Ok(Chunk::Done))).collect();
             Ok(Box::new(chunks.into_iter()))
@@ -1525,7 +1525,7 @@ mod tests {
         let events = sink.events.lock().unwrap();
         assert!(events.iter().any(|e| matches!(
             e, Event::ToolCallEnd { id, output, failed: true }
-                if id == "c2" && output.starts_with("the arguments are not valid JSON (")
+                if id.as_str() == "c2" && output.starts_with("the arguments are not valid JSON (")
         )), "{events:?}");
     }
 }

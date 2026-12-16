@@ -98,7 +98,7 @@ mod tests {
         fn execute(&self, ctx: &CommandContext) -> Result<CommandResult> {
             Ok(CommandResult {
                 text: format!("{}|{}|{}", ctx.arg, ctx.session_id, ctx.cwd),
-                session_id: Some(ctx.session_id.clone()),
+                session_id: Some(protocol::SessionId::new(ctx.session_id.clone())),
             })
         }
     }
@@ -136,7 +136,7 @@ mod tests {
     fn dispatch_passes_arg_session_and_cwd_to_the_handler() {
         let result = bus().dispatch("/echo hello world", "s7", "/repo").unwrap().unwrap();
         assert_eq!(result.text, "hello world|s7|/repo");
-        assert_eq!(result.session_id.as_deref(), Some("s7"));
+        assert_eq!(result.session_id, Some(protocol::SessionId::new("s7")));
     }
 
     #[test]

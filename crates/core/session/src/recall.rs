@@ -4,7 +4,7 @@
 //! based search needs an embedding model and is not here.
 
 use crate::sqlite::SqliteSessionStore;
-use protocol::{CommandResult, CommandSpec, Role};
+use protocol::{CommandResult, CommandSpec, Role, SessionId};
 use sdk::{
     CommandContext, Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm,
     PluginManifest, RegistrationDecl, ResolverManifest, Result, SlashCommandHandler,
@@ -19,7 +19,7 @@ const LIMIT: usize = 8;
 /// One matching message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recall {
-    pub session_id: String,
+    pub session_id: SessionId,
     pub title: String,
     pub cwd: String,
     pub role: Role,
@@ -120,7 +120,7 @@ mod tests {
     fn recall_lists_sessions_with_the_id_to_resume() {
         let store = Arc::new(SqliteSessionStore::in_memory().unwrap());
         let s = store.create("/proj").unwrap();
-        store.push(&s.id, Role::User, "come configuro il parser?".into()).unwrap();
+        store.push(s.id.as_str(), Role::User, "come configuro il parser?".into()).unwrap();
         let out = RecallCommand::new(store).execute(&ctx("parser")).unwrap().text;
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], format!("come configuro il parser? · {} · /proj", s.id));

@@ -1,7 +1,7 @@
 //! Executes one turn. Never talks to the UI: emits `Event` on an `EventSink`.
 
 use crate::{EventSink, ModelGateway, PermissionCheck, Result, Tool, ToolContext, ToolExecutor, ToolPresentation};
-use protocol::SessionMessage;
+use protocol::{Effort, SessionMessage};
 use std::sync::Arc;
 
 /// Everything a turn needs, handed to the active `AgentRunner`.
@@ -12,7 +12,7 @@ pub struct TurnContext<'a> {
     pub gateway: &'a dyn ModelGateway,
     pub tools: &'a [&'a dyn Tool],
     pub model: Option<&'a str>,
-    pub effort: Option<&'a str>,
+    pub effort: Option<Effort>,
     pub controller: Arc<dyn TurnControl>,
     /// Executor seam chosen by the composition root (native or PTC).
     pub executor: &'a dyn ToolExecutor,

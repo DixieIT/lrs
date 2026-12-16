@@ -1,13 +1,13 @@
 //! Per-session widget state; implements the SDK `WidgetSink`.
 
-use protocol::WidgetRow;
+use protocol::{SessionId, WidgetRow};
 use sdk::WidgetSink;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
 #[derive(Default)]
 pub struct WidgetBus {
-    rows: RwLock<HashMap<String, HashMap<String, WidgetRow>>>,
+    rows: RwLock<HashMap<SessionId, HashMap<String, WidgetRow>>>,
 }
 
 impl WidgetBus {

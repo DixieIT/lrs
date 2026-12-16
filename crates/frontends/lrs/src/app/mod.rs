@@ -22,7 +22,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use model_ref::split_ref;
-use protocol::{Event, Health, ImagePart, ModelSet, Provider, RegistrySnapshot, RunRequest};
+use protocol::{
+    Effort, Event, Health, ImagePart, ModelSet, Provider, RegistryKind, RegistrySnapshot,
+    RegistryState, RunRequest, SessionId, ToolCallId,
+};
 use std::collections::HashMap;
 use crate::theme::{self, Theme, DEFAULT_THEME};
 use crate::ui::ask::Ask;
@@ -136,11 +139,11 @@ pub struct App {
     pub queued: Vec<String>,
     /// Name and arguments of each tool call in flight, by call id. A call's end
     /// carries only the id, so the transcript block is found through this.
-    tool_calls: HashMap<String, (String, serde_json::Value)>,
+    tool_calls: HashMap<ToolCallId, (String, serde_json::Value)>,
 
     client: std::sync::Arc<dyn crate::backend::Backend>,
     cwd: String,
-    session_id: Option<String>,
+    session_id: Option<SessionId>,
     /// The turn that is running, if any. Asking it to stop marks it, and a second
     /// `^c` while it is marked leaves instead of asking again, so a stuck cancel
     /// never traps you.
@@ -156,7 +159,7 @@ pub struct App {
     side_tx: Sender<Side>,
     side_rx: Receiver<Side>,
     model_override: Option<String>,
-    effort: Option<String>,
+    effort: Option<Effort>,
     cfg: config::Config,
 
     /// Bumped by `touch()` on every content change; the wrap cache keys off it.
@@ -211,7 +214,7 @@ impl App {
             cwd: cwd_short,
             model: model.clone(),
             context_limit: health.context_limit,
-            executor: health.executor.clone(),
+            executor: health.executor.clone().unwrap_or_default(),
             hide_context: !cfg.status.context,
             ..Default::default()
         };
@@ -361,18 +364,18 @@ impl App {
             },
             Command::Resume(id) => self.resume(id),
             Command::Effort(arg) => match arg.as_deref().map(commands::normalise_effort) {
-                Some(Some(v)) => self.set_effort(&v),
+                Some(Some(effort)) => self.set_effort(effort),
                 Some(None) => self.notice("effort: low|medium|high|max|off", Level::Warn),
                 None => self.open_effort_picker(),
             },
         }
     }
 
-    fn set_effort(&mut self, v: &str) {
-        self.status.effort = v.to_string();
-        self.effort = Some(v.to_string());
-        let shown = if v.is_empty() { "off" } else { v };
-        self.notice(format!("effort → {shown}"), Level::Info);
+    fn set_effort(&mut self, effort: Effort) {
+        // `off` is shown as nothing in the status bar, as it always was.
+        self.status.effort = (effort != Effort::Off).then_some(effort);
+        self.effort = Some(effort);
+        self.notice(format!("effort → {effort}"), Level::Info);
     }
 
     fn set_theme(&mut self, name: &str) {
@@ -418,12 +421,15 @@ impl App {
     pub fn fetch_plugins(&self) {
         let client = self.client.clone();
         let tx = self.side_tx.clone();
-        let session = self.session_id.clone().unwrap_or_default();
+        let session = self.session_id.clone();
         std::thread::spawn(move || {
             let commands = client.commands().unwrap_or_default();
             // Only this session's panels: the server hosts other conversations,
-            // and their widgets are not ours to draw.
-            let widgets = client.widgets(&session).unwrap_or_default();
+            // and their widgets are not ours to draw. No session yet, no panels.
+            let widgets = match &session {
+                Some(session) => client.widgets(session).unwrap_or_default(),
+                None => Vec::new(),
+            };
             side::deliver(&tx, Side::Plugins { commands, widgets });
         });
     }
@@ -433,9 +439,9 @@ impl App {
     fn open_context(&mut self) {
         let client = self.client.clone();
         let tx = self.side_tx.clone();
-        let session = self.session_id.clone().unwrap_or_default();
+        let session = self.session_id.clone();
         std::thread::spawn(move || {
-            let result = client.run_command("/context", "", &session).map_err(|e| e.to_string());
+            let result = client.run_command("/context", "", session.as_ref()).map_err(|e| e.to_string());
             side::deliver(&tx, Side::Context(result));
         });
     }
@@ -444,10 +450,10 @@ impl App {
     fn run_plugin_command(&mut self, name: &str, arg: &str) {
         let client = self.client.clone();
         let tx = self.side_tx.clone();
-        let session = self.session_id.clone().unwrap_or_default();
+        let session = self.session_id.clone();
         let (name, arg) = (name.to_string(), arg.to_string());
         std::thread::spawn(move || {
-            let out = client.run_command(&name, &arg, &session).map_err(|e| e.to_string());
+            let out = client.run_command(&name, &arg, session.as_ref()).map_err(|e| e.to_string());
             side::deliver(&tx, Side::Command { name, result: out });
         });
     }
@@ -534,13 +540,11 @@ impl App {
     }
 
     pub fn open_effort_picker(&mut self) {
-        let current = self.effort.clone().unwrap_or_default();
-        let rows = ["low", "medium", "high", "max", "off"]
+        // No effort set means the provider default, which the "off" row stands for.
+        let current = self.effort.unwrap_or(Effort::Off);
+        let rows = [Effort::Low, Effort::Medium, Effort::High, Effort::Max, Effort::Off]
             .into_iter()
-            .map(|v| {
-                let is_current = if v == "off" { current.is_empty() } else { v == current };
-                Row::item(v, v).dot(is_current)
-            })
+            .map(|e| Row::item(e.as_str(), e.as_str()).dot(e == current))
             .collect();
         self.overlay = Some(Overlay::Pick(Picker::new(
             picker::Kind::Effort,
@@ -567,12 +571,11 @@ impl App {
         let list = if plugins { &self.registry.plugins } else { &self.registry.extensions };
         list.iter()
             .map(|e| {
-                let note = match (e.state.as_str(), e.live) {
-                    ("disabled", true) => "disabled · /reload to apply".to_string(),
-                    ("disabled", false) => "disabled".to_string(),
-                    (s, false) if s != "disabled" => format!("{s} · /reload to apply"),
-                    ("available", true) => "available".to_string(),
-                    _ => String::new(),
+                let note = match (e.state, e.live) {
+                    (RegistryState::Disabled, true) => "disabled · /reload to apply".to_string(),
+                    (RegistryState::Disabled, false) => "disabled".to_string(),
+                    (state, false) => format!("{state} · /reload to apply"),
+                    (RegistryState::Active, true) => String::new(),
                 };
                 Row::item(e.name.clone(), e.name.clone())
                     .hay(e.path.clone())
@@ -611,19 +614,19 @@ impl App {
         let currently_off = list
             .iter()
             .find(|e| e.name == name)
-            .map(|e| e.state == "disabled")
+            .map(|e| e.state == RegistryState::Disabled)
             .unwrap_or(false);
-        let state = if currently_off { "active" } else { "disabled" };
-        let kind = if plugins { "plugins" } else { "extensions" };
+        let state = if currently_off { RegistryState::Active } else { RegistryState::Disabled };
+        let kind = if plugins { RegistryKind::Plugin } else { RegistryKind::Extension };
         let client = self.client.clone();
         let tx = self.side_tx.clone();
         let cwd = self.cwd.clone();
-        let (kind, name, state) = (kind.to_string(), name.to_string(), state.to_string());
+        let name = name.to_string();
         std::thread::spawn(move || {
             // Global config, not the project's: a plugin you turn off is normally
             // off everywhere, and --project is the exception, not the default.
             let out = client
-                .set_registry(&kind, &name, &state, false, &cwd)
+                .set_registry(kind, &name, state, false, &cwd)
                 .map(|r| r.message)
                 .map_err(|e| e.to_string());
             side::deliver(&tx, Side::RegistrySet(out));
@@ -712,13 +715,14 @@ impl App {
             self.notice("a turn is running — ^c first", Level::Warn);
             return;
         }
-        let what = id.as_deref().map_or("the last session".to_string(), |id| format!("session {id}"));
+        let id = id.map(SessionId::new);
+        let what = id.as_ref().map_or("the last session".to_string(), |id| format!("session {id}"));
         self.notice(format!("resuming {what}…"), Level::Info);
         let client = self.client.clone();
         let tx = self.side_tx.clone();
         let cwd = self.cwd.clone();
         std::thread::spawn(move || {
-            let msg: Result<(String, Vec<protocol::SessionMessage>), String> = match id {
+            let msg: Result<(SessionId, Vec<protocol::SessionMessage>), String> = match id {
                 Some(id) => client.session(&id)
                     .map_err(|e| format!("could not read {id}: {e}"))
                     .and_then(|m| if m.is_empty() {
@@ -741,14 +745,14 @@ impl App {
                 Ok((session_id, messages)) => {
                     let blocks = resume::blocks(&messages);
                     Side::Resumed {
-                        summary: resume::summary(&session_id, &blocks),
-                        session_id,
+                        summary: resume::summary(session_id.as_str(), &blocks),
+                        session_id: Some(session_id),
                         blocks,
                         error: None,
                     }
                 }
                 Err(e) => Side::Resumed {
-                    session_id: String::new(),
+                    session_id: None,
                     summary: String::new(),
                     blocks: Vec::new(),
                     error: Some(e),
@@ -783,8 +787,9 @@ impl App {
                     picker::Kind::Model => self.choose_model(&id),
                     picker::Kind::Provider => self.open_connect(&id),
                     picker::Kind::Effort => {
-                        let v = if id == "off" { String::new() } else { id };
-                        self.set_effort(&v);
+                        if let Some(effort) = commands::normalise_effort(&id) {
+                            self.set_effort(effort);
+                        }
                     }
                     picker::Kind::Theme => self.set_theme(&id),
                     picker::Kind::Registry { plugins } => {
@@ -895,15 +900,15 @@ impl App {
         let req = RunRequest {
             text,
             cwd: self.cwd.clone(),
-            session_id: self.session_id.clone().unwrap_or_default(),
+            session_id: self.session_id.clone(),
             model: self.model_override.clone(),
-            effort: self.effort.clone(),
+            effort: self.effort,
             images,
         };
         match self.client.start_run(&req) {
             Ok(resp) => {
                 self.session_id = Some(resp.session_id.clone());
-                self.status.session = resp.session_id.clone();
+                self.status.session = resp.session_id.to_string();
                 self.status.busy = true;
 
                 let (tx, rx) = mpsc::channel();
@@ -1254,8 +1259,10 @@ impl App {
                     Some(e) => self.notice(e, Level::Warn),
                     None => {
                         self.blocks = blocks;
-                        self.session_id = Some(session_id.clone());
-                        self.status.session = session_id;
+                        if let Some(id) = session_id {
+                            self.status.session = id.to_string();
+                            self.session_id = Some(id);
+                        }
                         self.notice(summary, Level::Info);
                         self.follow = true;
                         self.touch();
@@ -1360,10 +1367,10 @@ impl App {
                         // minted for it; adopt it, or the state the handler just
                         // set would belong to a conversation we never continue.
                         if self.session_id.is_none()
-                            && let Some(id) = res.session_id.filter(|id| !id.is_empty())
+                            && let Some(id) = res.session_id.filter(|id| !id.as_str().is_empty())
                         {
-                            self.session_id = Some(id.clone());
-                            self.status.session = id;
+                            self.status.session = id.to_string();
+                            self.session_id = Some(id);
                         }
                         // The handler may have set or cleared a panel: ask the
                         // backend what this session shows now.
@@ -1408,7 +1415,7 @@ impl App {
                 // The end carries only the call id: its name and arguments are
                 // what the start remembered.
                 let (name, args) = self.tool_calls.remove(&id)
-                    .unwrap_or((id, serde_json::Value::Null));
+                    .unwrap_or((id.to_string(), serde_json::Value::Null));
                 // `todo_write` draws itself: its package publishes the checklist as
                 // a plugin panel, which arrives as `WidgetUpdated`.
                 if name == "todo_write" {
@@ -2152,14 +2159,14 @@ mod tests {
                     api_key_env: "ANTHROPIC_API_KEY".into(),
                     base_url: "https://api.anthropic.com/v1".into(),
                     connected: true,
-                    ..Default::default()
+                    models: vec![]
                 },
                 Provider {
                     name: "opencode-go".into(),
                     api_key_env: "OPENCODE_API_KEY".into(),
                     base_url: "https://opencode.ai/zen/go/v1".into(),
                     connected: false,
-                    ..Default::default()
+                    models: vec![]
                 },
             ],
             loaded: true,
@@ -2220,7 +2227,7 @@ mod tests {
             .send(Side::Catalog {
                 models: vec!["anthropic:claude-opus-5".into()],
                 current: "anthropic:claude-opus-5".into(),
-                providers: vec![Provider { name: "anthropic".into(), ..Default::default() }],
+                providers: vec![Provider { name: "anthropic".into(), api_key_env: String::new(), base_url: String::new(), connected: false, models: vec![] }],
                 error: None,
             })
             .unwrap();
@@ -2327,13 +2334,13 @@ mod tests {
         a.side_tx
             .send(Side::Resumed {
                 blocks: vec![Block::User("prima".into()), Block::Assistant("dopo".into())],
-                session_id: "20250101_120000_abcdef".into(),
+                session_id: Some("20250101_120000_abcdef".into()),
                 summary: "resumed 20250101_120000_abcdef — 1 turn(s)".into(),
                 error: None,
             })
             .unwrap();
         a.pump();
-        assert_eq!(a.session_id.as_deref(), Some("20250101_120000_abcdef"));
+        assert_eq!(a.session_id.as_ref().map(SessionId::as_str), Some("20250101_120000_abcdef"));
         assert!(matches!(a.blocks.first(), Some(Block::User(t)) if t == "prima"));
         // the next turn continues that conversation rather than starting a new one
         assert_eq!(a.status.session, "20250101_120000_abcdef");
@@ -2345,7 +2352,7 @@ mod tests {
         a.side_tx
             .send(Side::Resumed {
                 blocks: Vec::new(),
-                session_id: String::new(),
+                session_id: None,
                 summary: String::new(),
                 error: Some("no earlier session in this project".into()),
             })
@@ -2538,7 +2545,7 @@ mod tests {
             name: "/goal".into(),
             description: "Set, pause, resume, or clear a session goal".into(),
             subcommands: vec!["<objective>".into(), "pause".into()],
-            ..Default::default()
+            args_schema: None, owner: None
         }
     }
 
@@ -3003,21 +3010,21 @@ mod tests {
                 RegistryEntry {
                     name: "goal".into(),
                     path: "/home/u/.lele/plugins/goal".into(),
-                    state: "active".into(),
+                    state: protocol::RegistryState::Active,
                     live: true,
                 },
                 // Turned off in config but still loaded: the reload hasn't happened.
                 RegistryEntry {
                     name: "roast".into(),
                     path: "/home/u/.lele/plugins/roast".into(),
-                    state: "disabled".into(),
+                    state: protocol::RegistryState::Disabled,
                     live: true,
                 },
             ],
             extensions: vec![RegistryEntry {
                 name: "lele-pet".into(),
                 path: "/home/u/.lele/extensions/lele-pet".into(),
-                state: "active".into(),
+                state: protocol::RegistryState::Active,
                 live: false,
             }],
             error: None,
@@ -3125,7 +3132,7 @@ mod tests {
                 name: "/plugins".into(),
                 result: Ok(protocol::CommandResult {
                     text: "[bold green]●[/bold green] goal  attivo".into(),
-                    ..Default::default()
+                    session_id: None
                 }),
             })
             .unwrap();
@@ -3193,7 +3200,7 @@ mod tests {
             })
             .unwrap();
         a.pump();
-        assert_eq!(a.session_id.as_deref(), Some("20250101_120000_abcdef"));
+        assert_eq!(a.session_id.as_ref().map(SessionId::as_str), Some("20250101_120000_abcdef"));
     }
 
     #[test]
@@ -3205,12 +3212,12 @@ mod tests {
                 name: "/goal".into(),
                 result: Ok(protocol::CommandResult {
                     session_id: Some("altra".into()),
-                    ..Default::default()
+                    text: String::new()
                 }),
             })
             .unwrap();
         a.pump();
-        assert_eq!(a.session_id.as_deref(), Some("mia"));
+        assert_eq!(a.session_id.as_ref().map(SessionId::as_str), Some("mia"));
     }
 
     #[test]
@@ -3314,8 +3321,8 @@ mod tests {
     fn the_model_picker_finds_a_group_and_a_fragment_typed_together() {
         let mut a = app();
         a.catalog.providers = vec![
-            Provider { name: "llamacpp".into(), connected: true, ..Default::default() },
-            Provider { name: "openrouter".into(), connected: true, ..Default::default() },
+            Provider { name: "llamacpp".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
+            Provider { name: "openrouter".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
         ];
         a.catalog.models = vec![
             "llamacpp/hy-local/x.gguf".into(),
@@ -3336,8 +3343,8 @@ mod tests {
     fn a_local_servers_models_are_listed_under_it_not_under_openrouter() {
         let mut a = app();
         a.catalog.providers = vec![
-            Provider { name: "llamacpp".into(), connected: true, ..Default::default() },
-            Provider { name: "openrouter".into(), connected: true, ..Default::default() },
+            Provider { name: "llamacpp".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
+            Provider { name: "openrouter".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
         ];
         a.catalog.models = vec![
             "thinkingmachines/inkling-2-mini".into(),

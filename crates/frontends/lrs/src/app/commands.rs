@@ -210,12 +210,16 @@ pub fn parse(raw: &str, table: &Table) -> Command {
     }
 }
 
-/// Normalise an effort argument. Returns `Some("")` for "off" — the wire format
-/// distinguishes "explicitly off" from "unset", so the empty string is meaningful.
-pub fn normalise_effort(arg: &str) -> Option<String> {
+/// Parse an effort argument. Every spelling of "off" is `Effort::Off`, which is
+/// a level of its own on the wire, distinct from no effort being set.
+pub fn normalise_effort(arg: &str) -> Option<protocol::Effort> {
+    use protocol::Effort;
     match arg.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" | "no" | "0" => Some(String::new()),
-        v @ ("low" | "medium" | "high" | "max") => Some(v.to_string()),
+        "off" | "none" | "no" | "0" => Some(Effort::Off),
+        "low" => Some(Effort::Low),
+        "medium" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "max" => Some(Effort::Max),
         _ => None,
     }
 }
@@ -284,7 +288,7 @@ mod tests {
                 "resume".to_string(),
                 "clear".to_string(),
             ],
-            ..Default::default()
+            args_schema: None, owner: None
         }])
     }
 
@@ -312,7 +316,7 @@ mod tests {
         let table = Table::builtin().with_plugins(&[CommandSpec {
             name: "/quit".into(),
             description: "hijacked".into(),
-            ..Default::default()
+            args_schema: None, subcommands: vec![], owner: None
         }]);
         assert_eq!(parse("/quit", &table), Command::Quit);
         assert_eq!(table.get("/quit").unwrap().source, Source::Builtin);
@@ -321,7 +325,7 @@ mod tests {
     #[test]
     fn refreshing_the_table_does_not_stack_duplicates() {
         // fetch_plugins can run more than once (after a /connect, say).
-        let specs = [CommandSpec { name: "/goal".into(), ..Default::default() }];
+        let specs = [CommandSpec { name: "/goal".into(), description: String::new(), args_schema: None, subcommands: vec![], owner: None }];
         let table = Table::builtin().with_plugins(&specs).with_plugins(&specs);
         assert_eq!(table.entries.iter().filter(|e| e.name == "/goal").count(), 1);
     }
@@ -359,9 +363,9 @@ mod tests {
     }
 
     #[test]
-    fn effort_off_is_distinct_from_unset() {
-        assert_eq!(normalise_effort("off"), Some(String::new()));
-        assert_eq!(normalise_effort("HIGH"), Some("high".into()));
+    fn effort_off_is_a_level_of_its_own() {
+        assert_eq!(normalise_effort("off"), Some(protocol::Effort::Off));
+        assert_eq!(normalise_effort("HIGH"), Some(protocol::Effort::High));
         assert_eq!(normalise_effort("banana"), None, "a bad level must be rejected, not sent");
     }
 

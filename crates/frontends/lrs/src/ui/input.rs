@@ -670,7 +670,7 @@ mod tests {
                 "pause".to_string(),
                 "resume".to_string(),
             ],
-            ..Default::default()
+            args_schema: None, owner: None
         }])
     }
 

@@ -17,6 +17,7 @@ pub use memory::InMemorySessionStore;
 pub use recall::{Recall, RecallCommand, SessionRecallPlugin};
 pub use sqlite::SqliteSessionStore;
 
+use protocol::SessionId;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Longest title kept, in characters.
@@ -29,11 +30,11 @@ pub(crate) fn now_ms() -> i64 {
 /// `20261122-143005-9f3a1c`: UTC time to the second, so ids sort by creation,
 /// then a random suffix, so two sessions created in the same second (or by
 /// two processes) never collide.
-pub(crate) fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> SessionId {
     let secs = now_ms().div_euclid(1000);
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}-{:06x}", t / 3600, t / 60 % 60, t % 60, random24())
+    SessionId::new(format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}-{:06x}", t / 3600, t / 60 % 60, t % 60, random24()))
 }
 
 /// 24 random bits from the standard library's per-process random hasher keys,
@@ -81,10 +82,10 @@ mod tests {
 
     #[test]
     fn session_ids_sort_by_time_and_do_not_collide() {
-        let ids: Vec<String> = (0..200).map(|_| new_session_id()).collect();
-        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        let ids: Vec<SessionId> = (0..200).map(|_| new_session_id()).collect();
+        let unique: std::collections::HashSet<&SessionId> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());
-        let shape = &ids[0];
+        let shape = ids[0].as_str();
         assert_eq!(shape.len(), "20261122-143005-9f3a1c".len(), "{shape}");
         assert!(shape.starts_with("20"), "{shape}");
     }

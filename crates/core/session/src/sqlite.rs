@@ -8,7 +8,7 @@
 
 use crate::recall::Recall;
 use crate::{new_session_id, now_ms, title_of};
-use protocol::{Role, SessionMessage, SessionRow, ToolCall};
+use protocol::{Role, SessionId, SessionMessage, SessionRow, ToolCall};
 use rusqlite::{params, Connection, OptionalExtension};
 use sdk::{Error, Result, SessionStore};
 use std::path::Path;
@@ -123,7 +123,7 @@ impl SqliteSessionStore {
         ).map_err(unavailable)?;
         let rows = stmt.query_map(params![terms.join(" "), limit as i64], |r| {
             Ok(Recall {
-                session_id: r.get(0)?,
+                session_id: SessionId::new(r.get::<_, String>(0)?),
                 title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 cwd: r.get(2)?,
                 role: role_of(&r.get::<_, String>(3)?),
@@ -143,7 +143,7 @@ impl SessionStore for SqliteSessionStore {
         };
         self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "INSERT INTO sessions (id, cwd, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-            params![row.id, row.cwd, now],
+            params![row.id.as_str(), row.cwd, now],
         ).map_err(unavailable)?;
         Ok(row)
     }
@@ -235,7 +235,7 @@ impl SessionStore for SqliteSessionStore {
         ).map_err(unavailable)?;
         let rows = stmt.query_map(params![cwd], |r| {
             Ok(SessionRow {
-                id: r.get(0)?, cwd: r.get(1)?, title: r.get(2)?,
+                id: SessionId::new(r.get::<_, String>(0)?), cwd: r.get(1)?, title: r.get(2)?,
                 created_at: r.get(3)?, updated_at: r.get(4)?,
                 message_count: r.get::<_, i64>(5)?.try_into().unwrap_or(0),
             })
@@ -263,20 +263,20 @@ mod tests {
         let id = {
             let store = SqliteSessionStore::open(&path).unwrap();
             let row = store.create("/p").unwrap();
-            store.push(&row.id, Role::User, "read a".into()).unwrap();
-            store.append(&row.id, SessionMessage {
+            store.push(row.id.as_str(), Role::User, "read a".into()).unwrap();
+            store.append(row.id.as_str(), SessionMessage {
                 id: String::new(), role: Role::Assistant, content: String::new(), created_at: 0,
                 tool_calls: vec![call.clone()],
             }).unwrap();
-            store.append(&row.id, SessionMessage {
+            store.append(row.id.as_str(), SessionMessage {
                 id: "call_1".into(), role: Role::Tool, content: "alpha".into(), created_at: 0, tool_calls: vec![],
             }).unwrap();
-            store.push(&row.id, Role::Assistant, "it says alpha".into()).unwrap();
+            store.push(row.id.as_str(), Role::Assistant, "it says alpha".into()).unwrap();
             row.id
         };
         // A new process: open the same file again.
         let store = SqliteSessionStore::open(&path).unwrap();
-        let history = store.history(&id).unwrap();
+        let history = store.history(id.as_str()).unwrap();
         let shape: Vec<(Role, &str)> = history.iter().map(|m| (m.role, m.content.as_str())).collect();
         assert_eq!(shape, [(Role::User, "read a"), (Role::Assistant, ""), (Role::Tool, "alpha"), (Role::Assistant, "it says alpha")]);
         assert_eq!(history[1].tool_calls, [call]);
@@ -299,10 +299,10 @@ mod tests {
         let old = store.create("/p").unwrap();
         let other = store.create("/q").unwrap();
         let new = store.create("/p").unwrap();
-        store.push(&old.id, Role::User, "old".into()).unwrap();
+        store.push(old.id.as_str(), Role::User, "old".into()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        store.push(&new.id, Role::User, "new".into()).unwrap();
-        let ids: Vec<String> = store.list(Some("/p")).unwrap().into_iter().map(|r| r.id).collect();
+        store.push(new.id.as_str(), Role::User, "new".into()).unwrap();
+        let ids: Vec<SessionId> = store.list(Some("/p")).unwrap().into_iter().map(|r| r.id).collect();
         assert_eq!(ids, [new.id.clone(), old.id.clone()]);
         assert_eq!(store.list(None).unwrap().len(), 3);
         assert!(!ids.contains(&other.id));
@@ -312,11 +312,11 @@ mod tests {
     fn recall_finds_questions_and_answers_but_not_tool_output() {
         let store = SqliteSessionStore::in_memory().unwrap();
         let a = store.create("/p").unwrap();
-        store.append(&a.id, message(Role::User, "come si configura il parser di Rust?")).unwrap();
-        store.append(&a.id, message(Role::Tool, "parser internals dump")).unwrap();
-        store.append(&a.id, message(Role::Assistant, "Il parser si configura in config.toml")).unwrap();
+        store.append(a.id.as_str(), message(Role::User, "come si configura il parser di Rust?")).unwrap();
+        store.append(a.id.as_str(), message(Role::Tool, "parser internals dump")).unwrap();
+        store.append(a.id.as_str(), message(Role::Assistant, "Il parser si configura in config.toml")).unwrap();
         let b = store.create("/q").unwrap();
-        store.append(&b.id, message(Role::User, "deploy su Docker")).unwrap();
+        store.append(b.id.as_str(), message(Role::User, "deploy su Docker")).unwrap();
 
         let hits = store.search("parser config", 10).unwrap();
         assert!(!hits.is_empty() && hits.iter().all(|h| h.session_id == a.id), "{hits:?}");
@@ -330,7 +330,7 @@ mod tests {
     fn search_text_is_never_query_syntax_and_accents_do_not_matter() {
         let store = SqliteSessionStore::in_memory().unwrap();
         let s = store.create("/p").unwrap();
-        store.append(&s.id, message(Role::User, "perché il caffè è amaro")).unwrap();
+        store.append(s.id.as_str(), message(Role::User, "perché il caffè è amaro")).unwrap();
         assert_eq!(store.search("perche caffe", 5).unwrap().len(), 1, "diacritics ignored");
         for hostile in ["\"", "AND OR NOT", "a*", "(x", "NEAR(", ""] {
             assert!(store.search(hostile, 5).is_ok(), "{hostile:?} must not be parsed as FTS5 syntax");
