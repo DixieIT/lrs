@@ -76,10 +76,11 @@ Verification before handing off:
 cargo check --workspace --all-targets          # default: local-runtime + legacy-http
 cargo check --workspace --all-targets --no-default-features --features lrs/legacy-http
 cargo test --workspace
-./check-architecture.sh
-./check-contract.sh
+cargo xtask verify        # dependency edges + contracts.inspect snapshot
 ```
 
-`contracts.inspect` is the inspectable contract. `./verify.sh inspect` prints it.
-`check-contract.sh` cross-checks it against the public symbols in the code; it
-cannot see signatures, so a changed port must be updated there by hand.
+`contracts.inspect` is the binding contract. Below its marker it is generated
+by `cargo xtask inspect` from the public surface of protocol, sdk and runtime,
+plus the edge rules of `cargo xtask arch`. `cargo xtask verify` fails on any
+difference: a contract change is committed together with its regenerated
+`contracts.inspect`, never hand-edited.

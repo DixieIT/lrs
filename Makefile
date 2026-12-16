@@ -5,10 +5,10 @@ inspect:
 	@cat contracts.inspect
 
 arch:
-	@./check-architecture.sh
+	@cargo xtask arch
 
 contract:
-	@./check-contract.sh
+	@cargo xtask inspect --check
 
 test:
 	@cargo test --workspace
@@ -16,5 +16,5 @@ test:
 build:
 	@cargo build --workspace
 
-verify: arch contract test
-	@echo "verify ok"
+verify:
+	@./verify.sh

@@ -1,789 +1,783 @@
-# contracts.inspect — generated view of the system surface.
+# contracts.inspect: the binding contract of the workspace.
+#
+# Everything below the marker is generated from the code by `cargo xtask inspect`
+# and checked by `cargo xtask verify`: a contract change that does not update this
+# file fails, and so does a hand edit that the code does not match.
+#
+#   edges   dependency rules over `cargo metadata` (cargo xtask arch)
+#   crates  public surface of protocol, sdk and runtime: types, fields,
+#           signatures, serde attributes, which types implement which ports
+#
+# Semantics (what a port means, invariants) live in the rustdoc of each item.
+# Workspace rules that are not machine-checked live in AGENTS.md.
 
-# No behaviour. Only types, signatures, edges and rules.
+;; ==== BEGIN GENERATED: cargo xtask inspect (do not edit below) ====
 
-# Validate with: ./check-architecture.sh
+// ===== edges (enforced by cargo xtask arch) =====
 
-[workspace]
+E1  protocol -> (no workspace crate)
+E2  sdk -> protocol only
+K   runtime -> protocol, sdk only
+C1  package -> not runtime, not frontend
+C2  package -> not another package
+C   package -> protocol, sdk, support only
+S1  support -> (no workspace crate)
+F   frontend -> not tool
+X   xtask -> (no workspace crate); nothing -> xtask
+N   nothing -> frontend
+C4  package src/lib.rs has `impl FunctionPlugin for` or `impl PluginManifest for` -> plugin.toml has [[registrations]]
 
-crate  contracts/protocol       -> lib     [crates/contracts/protocol/Cargo.toml]
+// ===== crate protocol (crates/contracts/protocol/src) =====
 
-crate  contracts/sdk            -> lib     [crates/contracts/sdk/Cargo.toml]
+// --- lib.rs
 
-crate  runtime                  -> lib     [crates/runtime/Cargo.toml]
-
-crate  frontends/lrs                 -> bin(lrs) [crates/frontends/lrs/Cargo.toml]
-
-dir    crates/core/                   -> 9 foundational sdk packages
-dir    crates/packages/               -> optional sdk packages (gateway, mcp, skills, …)
-
-dir    crates/support/                -> technical crates: no domain, no workspace dependencies
-
-[source]
-
-protocol   -> crates/contracts/protocol/src/lib.rs
-
-sdk        -> crates/contracts/sdk/src/*.rs
-
-runtime    -> crates/runtime/src/*.rs
-
-lrs             -> crates/frontends/lrs/src/main.rs
-
-[edges.allowed]
-
-protocol                        -> (none)
-
-sdk                             -> protocol
-
-runtime                         -> protocol, sdk
-
-core/*                               -> protocol, sdk, <own technical crates>, support/*
-
-packages/*                           -> protocol, sdk, <own technical crates>, support/*
-
-support/*                            -> (no workspace crate)
-
-lrs                                  -> protocol, sdk, [ureq]                  (legacy-http)
-                                        runtime, core/*, packages/*            (local-runtime)
-;; lrs is the composition root: the only crate allowed to depend on packages
-
-[edges.forbidden]
-
-core/*                               -X core/*, packages/*, runtime, lrs
-
-packages/*                           -X packages/*
-
-packages/*                           -X core/*
-
-support/*                            -X protocol, sdk, runtime, packages/*, support/*, lrs
-
-packages/*                           -X runtime
-
-packages/*                           -X lrs
-
-runtime                         -X core/*, packages/*
-
-runtime                         -X lrs
-
-protocol                        -X sdk
-
-[features.lrs]
-
-default                              = local-runtime, legacy-http
-
-legacy-http                          -> ureq
-
-local-runtime                        -> runtime, gateway, runner-react, tool-executor-native,
-                                        tool-executor-ptc, tool-permission, tools, tool-shell,
-                                        system-prompt, agent-tool-presentation, session
-
-;; ---------------------------------------------------------------------------
-
-;; contracts/protocol
-
-;; ---------------------------------------------------------------------------
-
-[module protocol]
-
-struct RunRequest {
-
-    session_id   : String
-
-    cwd          : String
-
-    text         : String
-
-    model        : Option<String>
-
-    effort       : Option<String>
-
-    images       : Vec<ImagePart>
-
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRequest {
+    pub session_id: String,
+    pub cwd: String,
+    pub text: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub images: Vec<ImagePart>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImagePart {
+    pub media_type: String,
+    pub data: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunResponse {
+    pub session_id: String,
+    pub job_id: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    TextDelta { text: String },
+    Thinking { text: String },
+    ToolCallStart { id: String, name: String, args: serde_json::Value },
+    ToolCallEnd { id: String, output: String, failed: bool },
+    WidgetUpdated { widget: WidgetRow },
+    JobFinished { session_id: String, job_id: String },
+    JobFailed { session_id: String, job_id: String, error: String },
+    ApprovalRequired { id: String, description: String },
+    Steered { text: String },
+    MessageAdded { message: SessionMessage },
+    Usage { input_tokens: u64, output_tokens: u64, context_limit: u64 },
+    Heartbeat,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub message_count: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMessage {
+    pub id: String,
+    pub role: Role,
+    pub content: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+    Tool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: String,
+    pub description: String,
+    pub args_schema: Option<serde_json::Value>,
+    pub subcommands: Vec<String>,
+    pub owner: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub text: String,
+    pub session_id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetRow {
+    pub session_id: String,
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginDescriptor {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub category: String,
+    pub enabled: bool,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub context_limit: u64,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Provider {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderList {
+    #[serde(default)]
+    pub providers: Vec<Provider>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelList {
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub current: String,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSet {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub missing_key_env: Option<String>,
+    #[serde(default)]
+    pub context_limit: u64,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub live: bool,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegistrySnapshot {
+    #[serde(default)]
+    pub plugins: Vec<RegistryEntry>,
+    #[serde(default)]
+    pub extensions: Vec<RegistryEntry>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub content: serde_json::Value,
+    #[serde(default)]
+    pub tool_calls: Vec<serde_json::Value>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMessages {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub messages: Vec<Message>,
 }
 
-struct ImagePart          { media_type : String, data : String }
+// ===== crate sdk (crates/contracts/sdk/src) =====
 
-struct RunResponse        { session_id : String, job_id : String }
+// --- lib.rs
 
-enum Event {
+pub use capability::Capability;
+pub use command::{CommandContext, SlashCommandHandler};
+pub use ports::{
+    DefaultModel, PermissionCheck, Scope, SystemPrompt, ToolExecutor, ToolPresentation,
+    Tools,
+};
+pub use error::Error;
+pub use gateway::{Chunk, ModelGateway, ModelInfo, ProviderInfo, Stream};
+pub use mcp::McpProvider;
+pub use plugin::{
+    Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, InjectCtx,
+    PluginForm, PluginManifest, RegistrationDecl, RegistrationHandle, ResolverManifest,
+    Service,
+};
+pub use runner::{AgentRunner, TurnContext, TurnControl};
+pub use session::SessionStore;
+pub use sinks::{ConfigStore, EventSink, FsPort, SecretVault, WidgetSink};
+pub use skill::{SkillDescriptor, SkillProvider};
+pub use tool::{Tool, ToolContext, ToolOutput};
+pub mod service_keys {
+    pub const TOOL_PRESENTATION: &str = "agent-tool-presentation";
+    pub const DEFAULT_MODEL: &str = "agent-default-model";
+    pub const SYSTEM_PROMPT: &str = "system-prompt";
+    pub const SCOPE: &str = "scope";
+    pub const SESSION: &str = "session";
+    pub const NATIVE_EXECUTOR: &str = "native";
+    pub const PTC_EXECUTOR: &str = "ptc";
+    pub const TOOLS: &str = "tools";
+    pub const TOOL_PERMISSION: &str = "tool-permission";
+    pub const REACT_RUNNER: &str = "react";
+    pub const SECRET_VAULT: &str = "secrets";
+    pub const CONFIG_STORE: &str = "config";
+}
+pub use service_keys::{
+    DEFAULT_MODEL, NATIVE_EXECUTOR, PTC_EXECUTOR, REACT_RUNNER, SCOPE, SESSION,
+    CONFIG_STORE, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION, TOOL_PRESENTATION,
+};
+pub type Result<T> = std::result::Result<T, Error>;
 
-    TextDelta         { text : String }
+// --- capability.rs
 
-    Thinking          { text : String }
-
-    ToolCallStart     { id : String, name : String, args : Value }
-
-    ToolCallEnd       { id : String, output : String, failed : bool }
-
-    WidgetUpdated     { widget : WidgetRow }
-
-    JobFinished       { session_id : String, job_id : String }
-
-    JobFailed         { session_id : String, job_id : String, error : String }
-
-    ApprovalRequired  { id : String, description : String }
-
-    Steered           { text : String }
-    MessageAdded      { message : SessionMessage }   ;; every message a turn adds; the runtime persists it
-
-    Usage             { input_tokens : u64, output_tokens : u64, context_limit : u64 }
-
-    Heartbeat
-
+pub trait Capability: Send + Sync {
+    fn name(&self) -> &str;
+    fn instructions(&self) -> &[String] {}
+    fn tools(&self) -> Vec<Box<dyn Tool>> {}
+    fn on_session_start(
+        &self,
+        _session_id: &str,
+        _events: &dyn EventSink,
+    ) -> Result<()> {}
+    fn on_before_model(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {}
+    fn on_after_tool(
+        &self,
+        _session_id: &str,
+        _tool: &str,
+        _events: &dyn EventSink,
+    ) -> Result<()> {}
+    fn on_turn_end(&self, _session_id: &str, _events: &dyn EventSink) -> Result<()> {}
+    fn widgets(&self) -> Option<&dyn WidgetSink> {}
+    fn config(&self) -> Option<&dyn ConfigStore> {}
 }
 
-struct SessionRow    { id, cwd : String, title : Option<String>, created_at, updated_at : i64,
-                       message_count : u64 }   ;; serde(default); times in Unix ms
+// --- command.rs
 
-struct SessionMessage{ id, role : Role, content : String, created_at : i64,
-                       tool_calls : Vec<ToolCall> }   ;; serde(default); Tool: id = answered call
-struct ToolCall      { id, name, arguments : String }  ;; arguments: raw JSON text from the model
-
-enum  Role           { User | Assistant | System | Tool }
-
-struct CommandSpec   { name, description : String, args_schema : Option<Value>,
-
-                       subcommands : Vec<String>, owner : Option<String> }
-
-struct CommandResult { text : String, session_id : Option<String> }
-
-struct WidgetRow     { session_id, id, title, body : String }
-
-struct PluginDescriptor { id, name, version, category : String, enabled : bool }
-
-;; ---------------------------------------------------------------------------
-
-;; contracts/sdk
-
-;; ---------------------------------------------------------------------------
-
-[module sdk]
-
-type Result<T> = std::result::Result<T, Error>
-
-enum Error {
-
-    AuthRequired    { provider : String }
-
-    Cancelled
-
-    Timeout         { limit_ms : u64 }
-
-    PermissionDenied(String)
-
-    RateLimited     { provider : String, retry_after : Option<u64> }
-
-    InvalidInput(String)
-
-    Unavailable(String)
-
-    Internal(String)
-
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandContext {
+    pub arg: String,
+    pub session_id: String,
+    pub cwd: String,
+}
+pub trait SlashCommandHandler: Send + Sync {
+    fn spec(&self) -> CommandSpec;
+    fn execute(&self, ctx: &CommandContext) -> Result<CommandResult>;
 }
 
-[sdk.service_keys]
-TOOL_PRESENTATION = "agent-tool-presentation"
-DEFAULT_MODEL     = "agent-default-model"
-SYSTEM_PROMPT     = "system-prompt"
-SCOPE             = "scope"
-SESSION           = "session"
-NATIVE_EXECUTOR   = "native"
-PTC_EXECUTOR      = "ptc"
-TOOLS             = "tools"
-TOOL_PERMISSION   = "tool-permission"   ;; service: Arc<PermissionCheck>
-REACT_RUNNER      = "react"
-;; no inline service-name strings in runtime or packages
+// --- ports.rs
 
-;; --- 1. resolver manifest + topology ---------------------------------------
-
-enum PluginForm              { service | function }
-
-enum RegistrationDecl {
-
-    Service    { name : String }
-
-    Tool       { name : String }
-
-    Command    { name : String }
-
-    Widget     { id   : String }
-
-    Capability { name : String }
-
-    Mcp        { name : String }
-    Skill      { name : String }
-    Hook       { event : String }
-
-    Gateway    { name : String }
-
-    Runner     { name : String }
-
+pub trait ToolExecutor: Send + Sync {
+    fn name(&self) -> &str;
+    fn execute(
+        &self,
+        tool: &dyn Tool,
+        args: Value,
+        ctx: &ToolContext,
+        permission: &PermissionCheck,
+    ) -> Result<ToolOutput>;
+    fn definitions(&self, tools: &[&dyn Tool]) -> Vec<Value>;
+    fn dispatch(
+        &self,
+        call: &str,
+        args: Value,
+        tools: &[&dyn Tool],
+        ctx: &ToolContext,
+        permission: &PermissionCheck,
+    ) -> Result<ToolOutput>;
+}
+pub type PermissionCheck = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
+pub trait ToolPresentation: Send + Sync {
+    fn render_call(&self, name: &str, args: &Value) -> String;
+    fn render_result(&self, output: &ToolOutput) -> String;
+    fn render_diagnostic(&self, error: &crate::Error) -> String;
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scope {
+    pub cwd: String,
+    pub session_id: String,
+}
+pub trait DefaultModel: Send + Sync {
+    fn resolve(&self, scope: &Scope, override_model: Option<&str>) -> Result<String>;
+    fn context_limit(&self, model: &str) -> Result<u64>;
+}
+pub trait SystemPrompt: Send + Sync {
+    fn compose(&self, scope: &Scope, capabilities: &[String]) -> String;
+}
+pub trait Tools: Send + Sync {
+    fn active(&self, scope: &Scope) -> Vec<&dyn Tool>;
 }
 
-struct ResolverManifest {
+// --- error.rs
 
-    id, name, version : String
-
-    form              : PluginForm
-
-    registrations     : Vec<RegistrationDecl>
-
-    config_schema     : Option<Value>
-
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum Error {
+    AuthRequired { provider: String },
+    Cancelled,
+    Timeout { limit_ms: u64 },
+    PermissionDenied(String),
+    RateLimited { provider: String, retry_after: Option<u64> },
+    InvalidInput(String),
+    Unavailable(String),
+    Internal(String),
 }
 
-trait PluginManifest { fn manifest() -> ResolverManifest }
+// --- gateway.rs
 
-struct Config(pub Value)
-
-fn Config::new(Value) -> Config
-
-fn Config::get(&self, &str) -> Option<&Value>
-
-struct RegistrationHandle
-
-fn RegistrationHandle::new(impl FnOnce() + Send + Sync) -> RegistrationHandle
-
-fn RegistrationHandle::none() -> RegistrationHandle
-
-impl Drop for RegistrationHandle          ; undo on drop
-
-struct Disposer { handles : Vec<RegistrationHandle> }
-
-fn Disposer::push(&mut self, RegistrationHandle)
-
-fn Disposer::add(&mut self, impl IntoIterator<Item=RegistrationHandle>)
-
-;; registrations are effects, never direct struct mutation
-
-enum Contribution {
-    Service    { name : String, service : Arc<dyn Any+Send+Sync> }
-    Tool       { tool : Box<dyn Tool> }
-    Command    { handler : Box<dyn SlashCommandHandler> }   ;; spec from handler.spec()
-    Widget     { widget : WidgetRow }
-    Capability { capability : Box<dyn Capability> }
-    Hook       { event : &'static str, handler : Box<dyn Fn(&dyn Any)+Send+Sync> }
-    Mcp        { provider : Box<dyn McpProvider> }
-    Skill      { provider : Box<dyn SkillProvider> }
-    Gateway    { gateway : Box<dyn ModelGateway> }
-    Runner     { runner : Box<dyn AgentRunner> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub configured: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub provider: String,
+    pub context_limit: u64,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Chunk {
+    TextDelta(String),
+    Thinking(String),
+    ToolCallChunk { id: String, name: Option<String>, arguments_delta: String },
+    Usage { input_tokens: u64, output_tokens: u64 },
+    Done,
+    Idle,
+}
+pub type Stream = Box<dyn Iterator<Item = Result<Chunk>> + Send>;
+pub trait ModelGateway: Send + Sync {
+    fn id(&self) -> &str;
+    fn providers(&self) -> Result<Vec<ProviderInfo>>;
+    fn models(&self) -> Result<Vec<ModelInfo>>;
+    fn connect(&mut self, provider: &str, key: &str) -> Result<()>;
+    fn connect_shared(&self, provider: &str, key: &str) -> Result<()> {}
+    fn default_model(&self) -> Option<String>;
+    fn context_limit(&self, _model: &str) -> u64 {}
+    fn stream(
+        &self,
+        model: &str,
+        messages: &[SessionMessage],
+        tools: &[serde_json::Value],
+    ) -> Result<Stream>;
 }
 
-trait Ctx : Send + Sync {
+// --- mcp.rs
 
-    effect   (&mut self, Contribution) -> Result<RegistrationHandle>
-
-    on       (&mut self, &'static str, Box<dyn Fn(&dyn Any)+Send+Sync>)
-
-                                                    -> Result<RegistrationHandle>
-
-    get      (&self, name : &str) -> Option<Arc<dyn Any+Send+Sync>>
-
-    declared (&self, name : &str) -> Arc<dyn Any+Send+Sync>
-
+pub trait McpProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn connect(&mut self, cwd: &str) -> Result<()>;
+    fn disconnect(&mut self) -> Result<()>;
+    fn capability(&self) -> Box<dyn Capability>;
 }
 
-trait EffectStore : Send + Sync {
-    apply     (&self, plugin_id : &str, Contribution) -> Result<RegistrationHandle>
+// --- plugin.rs
 
-    subscribe (&self, plugin_id : &str, &'static str, Box<dyn Fn(&dyn Any)+Send+Sync>) -> Result<RegistrationHandle>
-
-
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RegistrationDecl {
+    Service { name: String },
+    Tool { name: String },
+    Command { name: String },
+    Mcp { name: String },
+    Skill { name: String },
+    Widget { id: String },
+    Capability { name: String },
+    Hook { event: String },
+    Gateway { name: String },
+    Runner { name: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolverManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub form: PluginForm,
+    pub registrations: Vec<RegistrationDecl>,
+    pub config_schema: Option<Value>,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginForm {
+    Service,
+    Function,
+}
+pub trait PluginManifest {
+    fn manifest() -> ResolverManifest;
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Config(pub Value);
+impl Config {
+    pub fn new(value: Value) -> Self {}
+    pub fn get(&self, key: &str) -> Option<&Value> {}
+}
+pub struct RegistrationHandle {}
+impl RegistrationHandle {
+    pub fn new(undo: impl FnOnce() + Send + Sync + 'static) -> Self {}
+}
+impl Drop for RegistrationHandle {}
+#[derive(Default)]
+pub struct Disposer {}
+impl Disposer {
+    pub fn push(&mut self, handle: RegistrationHandle) {}
+    pub fn add(&mut self, handles: impl IntoIterator<Item = RegistrationHandle>) {}
+}
+pub enum Contribution {
+    Service { name: String, service: Arc<dyn Any + Send + Sync> },
+    Tool { tool: Box<dyn crate::Tool> },
+    Command { handler: Box<dyn crate::SlashCommandHandler> },
+    Widget { widget: protocol::WidgetRow },
+    Capability { capability: Box<dyn crate::Capability> },
+    Mcp { provider: Box<dyn crate::McpProvider> },
+    Skill { provider: Box<dyn crate::SkillProvider> },
+    Hook { event: &'static str, handler: Box<dyn Fn(&dyn Any) + Send + Sync> },
+    Gateway { gateway: Box<dyn crate::ModelGateway> },
+    Runner { runner: Box<dyn crate::AgentRunner> },
+}
+pub trait EffectStore: Send + Sync {
+    fn apply(
+        &self,
+        plugin_id: &str,
+        contribution: Contribution,
+    ) -> Result<RegistrationHandle>;
+    fn subscribe(
+        &self,
+        plugin_id: &str,
+        event: &'static str,
+        handler: Box<dyn Fn(&dyn Any) + Send + Sync>,
+    ) -> Result<RegistrationHandle>;
+}
+pub trait Ctx: Send + Sync {
+    fn effect(&mut self, contribution: Contribution) -> Result<RegistrationHandle>;
+    fn on(
+        &mut self,
+        event: &'static str,
+        handler: Box<dyn Fn(&dyn Any) + Send + Sync>,
+    ) -> Result<RegistrationHandle>;
+    fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
+    fn declared(&self, name: &str) -> Arc<dyn Any + Send + Sync>;
+}
+#[derive(Default)]
+pub struct InjectCtx<'a> {}
+impl<'a> InjectCtx<'a> {
+    pub fn inject(&mut self, name: &'a str) -> Arc<dyn Any + Send + Sync> {}
+    pub fn declare(&mut self, name: &'a str, value: Value) {}
+    pub fn injections(&self) -> &[&'a str] {}
+}
+pub trait Service: PluginManifest + Send + Sync {
+    fn build(config: &Config, ctx: &InjectCtx) -> Result<Self>
+    where
+        Self: Sized;
+}
+pub trait FunctionPlugin: Send + Sync {
+    fn name(&self) -> &str;
+    fn registrations(&self) -> Vec<RegistrationDecl> {}
+    fn apply(&self, config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer>;
 }
 
-struct InjectCtx<'a>
+// --- runner.rs
 
-fn InjectCtx::inject(&mut self, &'a str) -> Arc<dyn Any+Send+Sync>
-
-fn InjectCtx::declare(&mut self, &'a str, Value)
-
-fn InjectCtx::injections(&self) -> &[&'a str]
-
-;; two mutually exclusive package forms — mixing makes Loader discard namespace
-
-trait Service : PluginManifest + Send + Sync {
-
-    fn build(config : &Config, ctx : &InjectCtx) -> Result<Self>
-
+pub struct TurnContext<'a> {
+    pub session_id: &'a str,
+    pub cwd: &'a str,
+    pub history: &'a [SessionMessage],
+    pub gateway: &'a dyn ModelGateway,
+    pub tools: &'a [&'a dyn Tool],
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub controller: Arc<dyn TurnControl>,
+    pub executor: &'a dyn ToolExecutor,
+    pub permission: &'a PermissionCheck,
+    pub presentation: &'a dyn ToolPresentation,
+    pub tool_context: ToolContext,
+}
+pub trait TurnControl: Send + Sync {
+    fn is_cancelled(&self) -> bool;
+    fn take_steers(&self) -> Vec<String>;
+}
+pub trait AgentRunner: Send + Sync {
+    fn id(&self) -> &str;
+    fn run(&self, ctx: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()>;
 }
 
-trait FunctionPlugin : Send + Sync {
+// --- session.rs
 
-    fn name          (&self) -> &str
-
-    fn registrations (&self) -> Vec<RegistrationDecl>
-
-    fn apply         (&self, &Config, &mut dyn Ctx) -> Result<Disposer>
-
+pub trait SessionStore: Send + Sync {
+    fn create(&self, cwd: &str) -> Result<SessionRow>;
+    fn push(&self, session_id: &str, role: Role, content: String) -> Result<()>;
+    fn append(&self, session_id: &str, message: SessionMessage) -> Result<()>;
+    fn history(&self, session_id: &str) -> Result<Vec<SessionMessage>>;
+    fn list(&self, cwd: Option<&str>) -> Result<Vec<SessionRow>>;
 }
 
-[module sdk::command]
+// --- sinks.rs
 
-struct CommandContext { arg, session_id, cwd : String }
-trait SlashCommandHandler : Send + Sync {
-    spec    (&self) -> CommandSpec
-    execute (&self, &CommandContext) -> Result<CommandResult>
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: Event);
 }
-;; CommandSpec is metadata only. Execution requires a handler contributed
-;; with the spec via ctx.effect(); no placeholder text is ever returned.
-
-;; --- 2. six domain ports ---------------------------------------------------
-
-struct ProviderInfo { id, name, base_url : String, configured : bool }
-
-struct ModelInfo    { id, provider : String, context_limit : u64 }
-
-enum  Chunk         { TextDelta(String) | Thinking(String)
-
-                    | ToolCallChunk{id,name:Option<String>,arguments_delta:String}
-
-                    | Usage{input_tokens:u64,output_tokens:u64} | Done | Idle }
-
-type  Stream        = Box<dyn Iterator<Item = Result<Chunk>> + Send>
-
-trait ModelGateway : Send + Sync {
-
-    providers     (&self) -> Result<Vec<ProviderInfo>>
-
-    models        (&self) -> Result<Vec<ModelInfo>>
-
-    connect       (&mut self, provider : &str, key : &str) -> Result<()>
-
-    default_model (&self) -> Option<String>
-
-    context_limit (&self, model : &str) -> u64
-
-    stream        (&self, model : &str, messages : &[SessionMessage],
-
-                   tools : &[Value]) -> Result<Stream>
-
+pub trait WidgetSink: Send + Sync {
+    fn upsert(&self, widget: WidgetRow);
+    fn remove(&self, session_id: &str, widget_id: &str);
+}
+pub trait SecretVault: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<String>>;
+    fn set(&self, key: &str, value: &str) -> Result<()>;
+}
+pub trait ConfigStore: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<String>>;
+    fn set(&self, key: &str, value: &str) -> Result<()>;
+}
+pub trait FsPort: Send + Sync {
+    fn read(&self, _path: &Path) -> Result<String> {}
+    fn write(&self, _path: &Path, _content: &str) -> Result<()> {}
+    fn list(&self, _path: &Path) -> Result<Vec<String>> {}
 }
 
-struct TurnContext<'a> {
+// --- skill.rs
 
-    session_id : &'a str
-
-    cwd        : &'a str
-
-    history    : &'a [SessionMessage]
-
-    gateway    : &'a dyn ModelGateway
-
-    tools      : &'a [&'a dyn Tool]
-
-    model      : Option<&'a str>
-
-    effort     : Option<&'a str>
-
-    controller : Arc<dyn TurnControl>
-    executor   : &'a dyn ToolExecutor
-    permission : &'a PermissionCheck      ;; resolved by the runtime; runner builds none
-    presentation : &'a dyn ToolPresentation ;; render_result on every result the model receives
-    tool_context : ToolContext
-
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillDescriptor {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+}
+pub trait SkillProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn discover(&self, cwd: &str) -> Result<Vec<SkillDescriptor>>;
+    fn load(&self, descriptor: &SkillDescriptor) -> Result<Box<dyn Capability>>;
 }
 
-trait TurnControl : Send + Sync {
+// --- tool.rs
 
-    is_cancelled (&self) -> bool
-
-    take_steers  (&self) -> Vec<String>
-
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>) -> Self {}
+    pub fn err(content: impl Into<String>) -> Self {}
+}
+#[derive(Clone)]
+pub struct ToolContext {
+    pub session_id: String,
+    pub cwd: String,
+    pub cancellation_token: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub fs: Arc<dyn FsPort>,
+}
+impl ToolContext {
+    pub fn is_cancelled(&self) -> bool {}
+}
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    fn parameters_schema(&self) -> Value;
+    fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput>;
 }
 
-;; a runner emits MessageAdded for every message it adds (assistant text and tool
-;; requests, tool results as rendered for the model, steers); it never stores anything
-trait AgentRunner : Send + Sync {
+// ===== crate runtime (crates/runtime/src) =====
 
-    run (&self, &TurnContext<'_>, &dyn EventSink) -> Result<()>
+// --- lib.rs
 
+pub use command_bus::CommandBus;
+pub use context::{ContextCommand, CONTEXT_COMMAND};
+pub use job_manager::{EventBus, JobManager, TurnController, TurnPreview};
+pub use registry::{LoaderCtx, Registry};
+pub use widget_bus::WidgetBus;
+pub struct Runtime {
+    pub registry: Arc<Registry>,
+    pub sessions: Arc<dyn SessionStore>,
+    pub jobs: Arc<JobManager>,
+    pub commands: Arc<CommandBus>,
+    pub widgets: Arc<WidgetBus>,
+}
+impl Runtime {
+    pub fn builder() -> RuntimeBuilder {}
+    pub fn from_parts(
+        registry: Arc<Registry>,
+        sessions: Arc<dyn SessionStore>,
+        jobs: Arc<JobManager>,
+        commands: Arc<CommandBus>,
+        widgets: Arc<WidgetBus>,
+    ) -> Self {}
+    pub fn plugin_manifests(&self) -> Vec<ResolverManifest> {}
+    pub fn reload(&mut self, config: &Config) -> Result<()> {}
+}
+#[derive(Default)]
+pub struct RuntimeBuilder {}
+impl RuntimeBuilder {
+    pub fn new() -> Self {}
+    pub fn with_plugin(mut self, plugin: Box<dyn FunctionPlugin>) -> Self {}
+    pub fn with_service<M: PluginManifest>(mut self) -> Self {}
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionStore>) -> Self {}
+    pub fn with_secret_vault(mut self, vault: Arc<dyn SecretVault>) -> Self {}
+    pub fn with_config_store(mut self, config: Arc<dyn ConfigStore>) -> Self {}
+    pub fn with_fs(mut self, fs: Arc<dyn FsPort>) -> Self {}
+    pub fn with_executor(mut self, key: impl Into<String>) -> Self {}
+    pub fn with_dependency(
+        mut self,
+        name: impl Into<String>,
+        value: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {}
+    pub fn build(mut self) -> Result<Runtime> {}
+}
+pub use sdk::Error as RuntimeError;
+
+// --- command_bus.rs
+
+pub struct CommandBus {}
+impl CommandBus {
+    pub fn new(registry: Arc<Registry>) -> Self {}
+    pub fn with_builtin(mut self, handler: Arc<dyn sdk::SlashCommandHandler>) -> Self {}
+    pub fn specs(&self) -> Vec<CommandSpec> {}
+    pub fn handler(&self, name: &str) -> Option<Arc<dyn sdk::SlashCommandHandler>> {}
+    pub fn dispatch(
+        &self,
+        input: &str,
+        session_id: &str,
+        cwd: &str,
+    ) -> Option<Result<CommandResult>> {}
+    pub fn run_command(
+        &self,
+        name: &str,
+        arg: &str,
+        session: &str,
+        cwd: &str,
+    ) -> Result<CommandResult> {}
 }
 
-struct ToolOutput { content : String, is_error : bool }
+// --- context.rs
 
-fn ToolOutput::ok(String) -> ToolOutput
-
-fn ToolOutput::err(String) -> ToolOutput
-
-struct ToolContext {
-
-    session_id        : String
-
-    cwd               : String
-
-    cancellation_token: Arc<dyn Fn() -> bool + Send + Sync>
-
-    fs                : Arc<dyn FsPort>
-
+pub const CONTEXT_COMMAND: &str = "context";
+pub struct ContextCommand {}
+impl ContextCommand {
+    pub fn new(jobs: Arc<JobManager>) -> Self {}
 }
+impl SlashCommandHandler for ContextCommand {}
+pub fn render(p: &TurnPreview) -> String {}
 
-fn ToolContext::is_cancelled(&self) -> bool
+// --- job_manager.rs
 
-trait Tool : Send + Sync {
-
-    name              (&self) -> &str
-
-    description       (&self) -> &str
-
-    parameters_schema (&self) -> Value
-
-    execute           (&self, Value, &ToolContext) -> Result<ToolOutput>
-
+#[derive(Clone, Default)]
+pub struct TurnController {}
+impl TurnController {
+    pub fn cancel(&self) {}
+    pub fn steer(&self, text: String) {}
+    pub fn cancellation(&self) -> Arc<AtomicBool> {}
+    pub fn handle(&self) -> Arc<dyn TurnControl + Send + Sync> {}
 }
-
-struct SkillDescriptor { name, description, source : String }
-
-trait SkillProvider : Send + Sync {
-
-    discover (&self, cwd : &str) -> Result<Vec<SkillDescriptor>>
-
-    load     (&self, &SkillDescriptor) -> Result<Box<dyn Capability>>
-
+impl TurnControl for ControllerView {}
+pub struct Subscription {}
+impl Drop for Subscription {}
+pub struct EventBus {}
+impl EventBus {
+    pub fn subscribe(&self, f: impl Fn(Event) + Send + Sync + 'static) -> Subscription {}
+    pub fn subscriber_count(&self) -> usize {}
 }
-
-trait McpProvider : Send + Sync {
-
-    id         (&self) -> &str
-
-    connect    (&mut self, cwd : &str) -> Result<()>
-
-    disconnect (&mut self) -> Result<()>
-
-    capability (&self) -> Box<dyn Capability>
-
+impl EventSink for EventBus {}
+impl EventSink for JobSink {}
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnPreview {
+    pub model: Option<String>,
+    pub executor: String,
+    pub system: Vec<String>,
+    pub tools: Vec<serde_json::Value>,
+    pub history: Vec<protocol::SessionMessage>,
 }
-
-trait Capability : Send + Sync {
-
-    name            (&self) -> &str
-
-    instructions    (&self) -> &[String]
-
-    tools           (&self) -> Vec<Box<dyn Tool>>
-
-    on_session_start(&self, &str, &dyn EventSink) -> Result<()>
-
-    on_before_model (&self, &str, &dyn EventSink) -> Result<()>
-
-    on_after_tool   (&self, &str, &str, &dyn EventSink) -> Result<()>
-
-    on_turn_end     (&self, &str, &dyn EventSink) -> Result<()>
-
-    widgets         (&self) -> Option<&dyn WidgetSink>
-
-    config          (&self) -> Option<&dyn ConfigStore>
-
+pub struct JobManager {}
+impl FsPort for DenyFs {}
+impl JobManager {
+    pub fn new(registry: Arc<Registry>, sessions: Arc<dyn SessionStore>) -> Self {}
+    pub fn with_fs(
+        registry: Arc<Registry>,
+        sessions: Arc<dyn SessionStore>,
+        fs: Arc<dyn FsPort>,
+    ) -> Self {}
+    pub fn select_executor(&self, key: &str) -> Result<()> {}
+    pub fn executor(&self) -> Result<(String, Arc<dyn sdk::ToolExecutor>)> {}
+    pub fn preview(&self, session_id: &str, cwd: &str) -> Result<TurnPreview> {}
+    pub fn events(&self) -> Arc<EventBus> {}
+    pub fn job_events(&self, job_id: &str) -> Option<Arc<EventBus>> {}
+    pub fn forget(&self, job_id: &str) {}
+    pub fn control(&self, job_id: &str) -> Option<TurnController> {}
+    pub fn active_jobs(&self) -> usize {}
+    pub fn start_run(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<String> {}
 }
+impl EventSink for RecordingSink<'_> {}
 
-;; --- 3. sinks --------------------------------------------------------------
+// --- registry.rs
 
-trait EventSink   : Send + Sync { emit(&self, Event) }
-
-trait WidgetSink  : Send + Sync { upsert(&self, WidgetRow)
-
-                                  remove(&self, session_id : &str, widget_id : &str) }
-
-trait SecretVault : Send + Sync { get(&self, &str) -> Result<Option<String>>
-
-                                  set(&self, &str, &str) -> Result<()> }
-
-trait ConfigStore : Send + Sync { get(&self, &str) -> Result<Option<String>>
-
-                                  set(&self, &str, &str) -> Result<()> }
-
-trait FsPort      : Send + Sync { read(&self, &Path) -> Result<String>
-
-                                  write(&self, &Path, &str) -> Result<()>
-
-                                  list(&self, &Path) -> Result<Vec<String>> }
-;; implemented by the composition root (lrs: LocalFs, confined to the project)
-
-;; ---------------------------------------------------------------------------
-
-;; core/runtime — pure orchestration
-
-;; ---------------------------------------------------------------------------
-
-[module sdk::ports]
-
-struct Scope { cwd : String, session_id : String }
-trait ToolExecutor : Send + Sync {
-    name        (&self) -> &str
-    execute     (&self, &dyn Tool, Value, &ToolContext,
-                 permission : &PermissionCheck) -> Result<ToolOutput>
-    definitions (&self, tools : &[&dyn Tool]) -> Vec<Value>      ;; what the model is offered
-    dispatch    (&self, call : &str, Value, tools : &[&dyn Tool], &ToolContext,
-                 permission : &PermissionCheck) -> Result<ToolOutput>
+#[derive(Default)]
+pub struct Registry {}
+impl Registry {
+    pub fn declare(&self, manifest: ResolverManifest) {}
+    pub fn provide(&self, name: impl Into<String>, value: Arc<dyn Any + Send + Sync>) {}
+    pub fn dependency(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {}
+    pub fn set_vault(&self, vault: Arc<dyn sdk::SecretVault>) {}
+    pub fn set_config(&self, config: Arc<dyn sdk::ConfigStore>) {}
+    pub fn manifests(&self) -> Vec<ResolverManifest> {}
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {}
+    pub fn command_specs(&self) -> Vec<CommandSpec> {}
+    pub fn find_command(&self, name: &str) -> Option<Arc<dyn SlashCommandHandler>> {}
+    pub fn capabilities(&self) -> Vec<Arc<dyn Capability>> {}
+    pub fn mcp_providers(&self) -> Vec<Arc<dyn McpProvider>> {}
+    pub fn skill_providers(&self) -> Vec<Arc<dyn SkillProvider>> {}
+    pub fn widgets(&self) -> Vec<WidgetRow> {}
+    pub fn executor(&self, key: &str) -> Option<Arc<dyn ToolExecutor>> {}
+    pub fn presentation(&self) -> Option<Arc<dyn ToolPresentation>> {}
+    pub fn system_prompt(&self) -> Option<Arc<dyn SystemPrompt>> {}
+    pub fn permission(&self) -> Option<Arc<PermissionCheck>> {}
+    pub fn active_runner(&self) -> Option<Arc<dyn AgentRunner>> {}
+    pub fn active_gateway(&self) -> Option<Arc<dyn ModelGateway>> {}
+    pub fn select_runner(&self, id: &str) -> Result<()> {}
+    pub fn select_gateway(&self, id: &str) -> Result<()> {}
 }
-;; native: offers every tool, dispatches by name
-;; ptc:    offers run_js; tools are tools.<name>(args) inside QuickJS (rquickjs =0.14.0),
-;;         each call decided by execute() on the caller's thread through `permission`;
-;;         run_js lists the tools as `declare const tools: {...}` (tool_schema::render_ts_declarations)
-;; both:   execute() = permission -> tool_schema::validate_args -> cancellation -> Tool::execute;
-;;         a schema mismatch is Ok(ToolOutput::err("invalid arguments for <tool>: ..."))
-type PermissionCheck = dyn Fn(&str,&Value) -> Result<()> + Send + Sync
-;; concrete PermissionPolicy + permission_closure live in crates/core/tool-permission
-;; enforcement lives in the deciding operation; no public check() to bypass
-
-trait ToolPresentation : Send + Sync {   ;; dyn port: Arc<dyn ToolPresentation> under TOOL_PRESENTATION
-    render_call       (&self, &str, &Value) -> String
-    render_result     (&self, &ToolOutput) -> String
-    render_diagnostic (&self, &Error) -> String
+pub struct LoaderCtx {}
+impl LoaderCtx {
+    pub fn new(plugin_id: impl Into<String>, registry: Arc<Registry>) -> Self {}
 }
-trait DefaultModel : Send + Sync {
-    resolve       (&self, &Scope, Option<&str>) -> Result<String>
-    context_limit (&self, &str) -> Result<u64>
+impl Ctx for LoaderCtx {}
+
+// --- widget_bus.rs
+
+#[derive(Default)]
+pub struct WidgetBus {}
+impl WidgetBus {
+    pub fn for_session(&self, session_id: &str) -> Vec<WidgetRow> {}
 }
-trait SystemPrompt : Send + Sync { compose(&self, &Scope, &[String]) -> String }
-trait Tools : Send + Sync        { active(&self, &Scope) -> Vec<&dyn Tool> }
-trait SessionStore : Send + Sync {
-    create  (&self, &str) -> Result<SessionRow>
-    push    (&self, &str, Role, String) -> Result<()>
-    append  (&self, &str, SessionMessage) -> Result<()>   ;; keeps tool_calls and a tool result's call id
-    history (&self, &str) -> Result<Vec<SessionMessage>>
-    list    (&self, Option<&str>) -> Result<Vec<SessionRow>>
-}
-
-[core.topology]
-core/agent/
-  ;; concrete runner moved to packages/agent-loop (see below)
-  core/agent/default-model/      -> Service   AgentDefaultModel
-  core/agent/tool-permission/    -> closure   permission_closure()   (no public service)
-  core/agent/tool-presentation/  -> plugin    AgentToolPresentation  (model-facing; results capped at 24 000 chars,
-                                            head + tail around an exact notice; never applied inside run_js)
-core/scope/                      -> Service   Scope
-core/session/                    -> SqliteSessionStore (durable, WAL, FTS5) | InMemorySessionStore (tests);
-                                   SessionRecallPlugin: /recall <words> (FTS5 over user messages and answers);
-                                   ids YYYYMMDD-HHMMSS-<rand>, title from the first user message
-core/system-prompt/              -> Service   SystemPrompt: "You are Lele
-Working directory: <Scope.cwd>" (Service{name="system-prompt"})
-core/tools/                      -> plugin    ToolsPlugin: read_file (offset/limit), write_file, edit_file (via FsPort)
-core/tool-executor-ptc/          -> plugin    PtcExecutorPlugin: Service{name="ptc"} (Arc<dyn ToolExecutor>)
-core/tool-permission/            -> plugin    PermissionPlugin: Service{name="tool-permission"}
-
-[packages.concrete]
-packages/agent-loop/             -> ReactLoopAgent implements sdk::AgentRunner
-                                   uses TurnContext::executor (definitions/dispatch) + TurnContext::permission
-packages/tool-shell/             -> Bash implements sdk::Tool ("bash"); ToolShellPlugin
-                                   shell chosen once: Git Bash (next to git on PATH) | PowerShell | sh;
-                                   own process group; tree killed on cancel (Err(Cancelled)) or timeout;
-                                   timeout_ms default 120000, max 600000; ANSI stripped; no size cap here
-packages/tool-executor-native/   -> ToolExecutorNative implements sdk::ToolExecutor
-                                   FunctionPlugin: registers Service{name="native"}
-;; core holds no concrete runner or tool-executor
-
-[core.edges]
-agent/loop/agent.rs  -> Phase(idle|maintenance|running), InboxState, Abort,
-                        ToolCallRecovery, PreparedStep, LlmCallConfig
-                        send/followup/steer/inject/cancel/wake_driver/turn/step
-                        turn/step events: start, end, request/header, assistant/attempt
-tools                -> tool-executor-native | tool-executor-ptc   (same seam)
-tool-executor-*      <- agent/tool-permission (closure passed in, not a wrapper)
-
-[module session]
-;; crates/core/session — concrete sdk::ports::SessionStore implementations
-
-struct SqliteSessionStore        ;; one database, ~/.lele/lrs/sessions.db in lrs
-
-fn SqliteSessionStore::open(path : &Path) -> Result<Self>
-
-fn SqliteSessionStore::search(&self, query : &str, limit : usize) -> Result<Vec<Recall>>
-
-impl SessionStore for SqliteSessionStore
-
-struct InMemorySessionStore
-
-impl SessionStore for InMemorySessionStore
-
-struct Recall { session_id, title, cwd : String, role : Role, snippet : String, updated_at : i64 }
-
-[module runtime]
-
-struct Runtime {
-
-    registry : Arc<Registry>
-
-    sessions : Arc<SessionStore>
-
-    jobs     : Arc<JobManager>
-
-    commands : Arc<CommandBus>
-
-    widgets  : Arc<WidgetBus>
-
-    disposers: Vec<Disposer>
-
-    plugins  : Vec<Box<dyn FunctionPlugin>>
-
-}
-
-fn Runtime::builder() -> RuntimeBuilder
-
-fn Runtime::plugin_manifests() -> Vec<ResolverManifest>
-
-fn Runtime::reload(&mut self, &Config) -> Result<()>
-
-struct RuntimeBuilder { plugins : Vec<Box<dyn FunctionPlugin>>,
-
-                            service_manifests : Vec<ResolverManifest> }
-
-fn RuntimeBuilder::new() -> Self
-
-fn RuntimeBuilder::with_plugin(self, Box<dyn FunctionPlugin>) -> Self
-
-fn RuntimeBuilder::with_service<M: PluginManifest>(self) -> Self
-
-fn RuntimeBuilder::with_fs(self, Arc<dyn FsPort>) -> Self
-
-fn RuntimeBuilder::with_executor(self, key : impl Into<String>) -> Self   ;; default "native"
-
-fn RuntimeBuilder::build(self) -> Result<Runtime>
-
-struct Registry {
-
-    tools        : RwLock<Vec<Arc<dyn Tool>>>
-
-    commands     : RwLock<Vec<CommandSpec>>
-
-    widgets      : RwLock<Vec<WidgetRow>>
-
-    gateways     : RwLock<Vec<Arc<dyn ModelGateway>>>
-
-    runners      : RwLock<Vec<Arc<dyn AgentRunner>>>
-
-    mcp          : RwLock<Vec<Arc<dyn McpProvider>>>
-
-    skills       : RwLock<Vec<Arc<dyn SkillProvider>>>
-
-    capabilities : RwLock<Vec<Arc<dyn Capability>>>
-
-    services     : RwLock<HashMap<String, Arc<dyn Any+Send+Sync>>>
-
-    hooks        : RwLock<HashMap<&'static str, Vec<Arc<dyn Fn(&dyn Any)+Send+Sync>>>>
-
-}
-
-fn    Registry::declare(&self, ResolverManifest)
-
-fn    Registry::manifests(&self) -> Vec<ResolverManifest>
-
-fn    Registry::executor(key : &str) -> Option<Arc<dyn ToolExecutor>>
-
-fn    Registry::permission() -> Option<Arc<PermissionCheck>>
-
-fn    Registry::system_prompt() -> Option<Arc<dyn SystemPrompt>>
-
-fn    Registry::presentation() -> Option<Arc<dyn ToolPresentation>>   ;; required by start_run
-
-fn    Registry::active_runner() -> Option<Arc<dyn AgentRunner>>
-
-fn    Registry::active_gateway() -> Option<Arc<dyn ModelGateway>>
-
-struct LoaderCtx { registry : Arc<Registry>,
-
-                   injections : HashMap<String, Arc<dyn Any+Send+Sync>> }
-
-impl Ctx for LoaderCtx
-
-;; sessions: runtime holds an Arc<dyn sdk::ports::SessionStore>; the concrete
-;; stores live in core/session — see [module session]
-
-struct TurnController
-
-fn TurnController::cancel(&self)
-
-fn TurnController::steer(&self, String)
-
-fn TurnController::handle(&self) -> Arc<dyn TurnControl + Send + Sync>
-
-struct EventBus
-
-impl EventSink for EventBus
-
-fn EventBus::subscribe(&self, impl Fn(Event) + Send + Sync + 'static)
-
-struct JobManager
-
-fn JobManager::events(&self) -> Arc<EventBus>
-
-fn JobManager::job_events(&self, job_id : &str) -> Option<Arc<EventBus>>
-
-fn JobManager::forget(&self, job_id : &str)
-
-fn JobManager::select_executor(&self, key : &str) -> Result<()>   ;; must be registered
-
-fn JobManager::executor(&self) -> Result<(String, Arc<dyn ToolExecutor>)>
-
-fn JobManager::preview(&self, session_id : &str, cwd : &str) -> Result<TurnPreview>   ;; what the next turn hands the model:
-;; system prompt (Registry::system_prompt, composed per turn, never stored) + session history
-
-struct TurnPreview { model : Option<String>, executor : String, system : Vec<String>,
-                     tools : Vec<Value>, history : Vec<SessionMessage> }
-
-fn CommandBus::with_builtin(self, Arc<dyn SlashCommandHandler>) -> Self    ;; built-ins win over packages
-
-struct ContextCommand                       ;; built-in `/context`: renders JobManager::preview verbatim
-
-fn JobManager::control(&self, job_id : &str) -> Option<TurnController>
-
-fn JobManager::start_run(&self, session_id : &str, cwd : &str, text : &str,
-
-                         model : Option<&str>, effort : Option<&str>) -> Result<String>
-
-struct CommandBus
-
-fn CommandBus::specs(&self) -> Vec<CommandSpec>
-
-fn CommandBus::dispatch(&self, input : &str, session_id : &str, cwd : &str) -> Option<Result<CommandResult>>
-
-struct WidgetBus
-
-impl WidgetSink for WidgetBus
-
-fn WidgetBus::for_session(&self, session_id : &str) -> Vec<WidgetRow>
-
-;; ---------------------------------------------------------------------------
-
-;; frontends/lrs — composition root only
-
-;; ---------------------------------------------------------------------------
-
-[module lrs]
-
-bin            lrs
-
-features       default = local-runtime, legacy-http
-
-mod            app, net, theme, ui
-
-backend        App talks to dyn Backend only
-
-backend.local  LocalBackend (local-runtime): runtime in process, default
-
-backend.http   HttpBackend  (legacy-http):   net::Client -> lele serve HTTP/SSE
-
-flags          --backend http|local (default local), --executor ptc|native (default ptc)
-
-;; ---------------------------------------------------------------------------
-
-;; checks performed by ./check-architecture.sh
-
-;; ---------------------------------------------------------------------------
-
-[checks]
-
-;; over crates/core/* and crates/packages/* alike; sibling names derived from the folders
-
-C1  no package depends on runtime or lrs
-
-C2  no package declares a sibling (core/* or packages/*) in Cargo.toml
-
-C3  no package source imports a sibling crate path
-
-C4  a package with a plugin has plugin.toml with [[registrations]]
-
-S1  support/* depends on no workspace crate
-
-K   runtime depends on no core/* or packages/* crate
-
-E   protocol does not depend on sdk
+impl WidgetSink for WidgetBus {}

@@ -1,7 +1,7 @@
 #!/bin/sh
-# One entry point for the inspectable contract.
+# One entry point for the workspace law.
 #   ./verify.sh inspect   -> print contracts.inspect
-#   ./verify.sh           -> architecture + contract + tests
+#   ./verify.sh           -> edges + contract snapshot + clippy + tests
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -11,7 +11,7 @@ if [ "${1:-}" = "inspect" ]; then
     exec cat contracts.inspect
 fi
 
-./check-architecture.sh
-./check-contract.sh
+cargo xtask verify
+cargo clippy --workspace --all-targets
 cargo test --workspace
 echo "verify ok"
