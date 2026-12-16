@@ -7,6 +7,7 @@ mod command;
 mod ports;
 mod error;
 mod gateway;
+mod http;
 mod mcp;
 mod plugin;
 mod runner;
@@ -22,6 +23,7 @@ pub use ports::{
 };
 pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
+pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 pub use mcp::McpProvider;
 pub use plugin::{
     Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl,
@@ -48,11 +50,12 @@ pub mod service_keys {
     pub const REACT_RUNNER: &str = "react";
     pub const SECRET_VAULT: &str = "secrets";
     pub const CONFIG_STORE: &str = "config";
+    pub const HTTP_CLIENT: &str = "http";
 }
 
 pub use service_keys::{
     DEFAULT_MODEL, NATIVE_EXECUTOR, PTC_EXECUTOR, REACT_RUNNER, SCOPE, SESSION,
-    CONFIG_STORE, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION, TOOL_PRESENTATION,
+    CONFIG_STORE, HTTP_CLIENT, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION, TOOL_PRESENTATION,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

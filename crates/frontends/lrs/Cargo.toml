@@ -12,13 +12,14 @@ path = "src/main.rs"
 [features]
 default = ["local-runtime"]
 # Embeds `runtime` directly in the frontend process.
-local-runtime = ["dep:runtime", "dep:gateway", "dep:runner-react", "dep:tool-executor-native", "dep:tool-executor-ptc", "dep:tool-permission", "dep:tools", "dep:system-prompt", "dep:agent-tool-presentation", "dep:session"]
+local-runtime = ["dep:runtime", "dep:gateway", "dep:http-client", "dep:runner-react", "dep:tool-executor-native", "dep:tool-executor-ptc", "dep:tool-permission", "dep:tools", "dep:system-prompt", "dep:agent-tool-presentation", "dep:session"]
 
 [dependencies]
 protocol = { workspace = true }
 sdk = { workspace = true }
 runtime = { workspace = true, optional = true }
 gateway = { workspace = true, optional = true }
+http-client = { workspace = true, optional = true }
 runner-react = { workspace = true, optional = true }
 tool-executor-native = { workspace = true, optional = true }
 tool-executor-ptc = { workspace = true, optional = true }

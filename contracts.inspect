@@ -223,6 +223,7 @@ pub use ports::{
 };
 pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
+pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 pub use mcp::McpProvider;
 pub use plugin::{
     Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl,
@@ -246,10 +247,12 @@ pub mod service_keys {
     pub const REACT_RUNNER: &str = "react";
     pub const SECRET_VAULT: &str = "secrets";
     pub const CONFIG_STORE: &str = "config";
+    pub const HTTP_CLIENT: &str = "http";
 }
 pub use service_keys::{
     DEFAULT_MODEL, NATIVE_EXECUTOR, PTC_EXECUTOR, REACT_RUNNER, SCOPE, SESSION,
-    CONFIG_STORE, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION, TOOL_PRESENTATION,
+    CONFIG_STORE, HTTP_CLIENT, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION,
+    TOOL_PRESENTATION,
 };
 pub type Result<T> = std::result::Result<T, Error>;
 pub type BoxFuture<'a, T> = std::pin::Pin<
@@ -406,6 +409,30 @@ pub trait ModelGateway: Send + Sync {
         messages: &'a [SessionMessage],
         tools: &'a [serde_json::Value],
     ) -> BoxFuture<'a, Result<ChunkStream>>;
+}
+
+// --- http.rs
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout: Option<Duration>,
+}
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: BoxStream<'static, Result<Vec<u8>>>,
+}
+pub trait HttpClient: Send + Sync {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'static, Result<HttpResponse>>;
 }
 
 // --- mcp.rs

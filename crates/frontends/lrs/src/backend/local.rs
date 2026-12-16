@@ -89,6 +89,9 @@ impl LocalBackend {
             .with_context(|| format!("opening project directory {}", project.display()))?;
         let vault: Arc<dyn SecretVault> = store.clone();
         let config: Arc<dyn ConfigStore> = store.clone();
+        // Outbound HTTP for the packages; the gateway reads it through `ctx.get`.
+        let http: Arc<dyn sdk::HttpClient> = Arc::new(http_client::NetHttpClient::from_env()
+            .context("starting the HTTP client")?);
         // Sessions outlive the process: one SQLite database under the home.
         let db = home.join("lrs").join("sessions.db");
         let durable = Arc::new(session::SqliteSessionStore::open(&db)
@@ -99,6 +102,7 @@ impl LocalBackend {
             .with_plugin(Arc::new(session::SessionRecallPlugin::new(durable)))
             .with_secret_vault(vault)
             .with_config_store(config)
+            .with_dependency(sdk::HTTP_CLIENT, Arc::new(http))
             .with_fs(Arc::new(fs))
             .with_plugin(Arc::new(gateway::GatewayPlugin))
             .with_plugin(Arc::new(runner_react::ReactLoopPlugin::new(

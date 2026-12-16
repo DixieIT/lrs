@@ -1,0 +1,23 @@
+[package]
+name = "http-client"
+description = "HttpClient port over hyper: runtime-agnostic async, keep-alive pool, proxies, timeouts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sdk = { workspace = true }
+async-net = { workspace = true }
+base64 = { workspace = true }
+futures-core = { workspace = true }
+futures-io = { workspace = true }
+futures-lite = { workspace = true }
+futures-rustls = { workspace = true }
+futures-timer = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
+
+[lints]
+workspace = true
