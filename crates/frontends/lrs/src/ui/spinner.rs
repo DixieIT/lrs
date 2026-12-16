@@ -197,8 +197,8 @@ mod tests {
         let mut s = Spinner { phrases: vec!["abcdef".into()], phrase: 0, frame: 0, held: 0 };
         let seen: Vec<usize> =
             (0..24).map(|_| { s.tick(); text(&s).matches('.').count() }).collect();
-        assert!(seen.iter().any(|&n| n == 0), "the dots never empty: {seen:?}");
-        assert!(seen.iter().any(|&n| n == 3), "the dots never fill: {seen:?}");
+        assert!(seen.contains(&0), "the dots never empty: {seen:?}");
+        assert!(seen.contains(&3), "the dots never fill: {seen:?}");
     }
 
     #[test]

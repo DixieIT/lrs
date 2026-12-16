@@ -40,3 +40,6 @@ crossterm = "0.29.0"
 dirs = "6.0.0"
 png = "0.18.0"
 ratatui = "0.30.2"
+
+[lints.clippy]
+wildcard_enum_match_arm = "deny"

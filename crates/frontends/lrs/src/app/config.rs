@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct Config {
+pub struct AppConfig {
     /// Theme name; absent means the built-in default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -57,13 +57,13 @@ pub fn path() -> Option<PathBuf> {
 /// Never fails: a missing or malformed config falls back to defaults. A frontend
 /// that refuses to start because of a stray character in a settings file is worse
 /// than one that ignores it.
-pub fn load() -> Config {
-    let Some(p) = path() else { return Config::default() };
-    let Ok(text) = std::fs::read_to_string(p) else { return Config::default() };
+pub fn load() -> AppConfig {
+    let Some(p) = path() else { return AppConfig::default() };
+    let Ok(text) = std::fs::read_to_string(p) else { return AppConfig::default() };
     toml::from_str(&text).unwrap_or_default()
 }
 
-pub fn save(cfg: &Config) -> anyhow::Result<()> {
+pub fn save(cfg: &AppConfig) -> anyhow::Result<()> {
     let Some(p) = path() else {
         anyhow::bail!("no home directory to save settings in")
     };
@@ -80,47 +80,47 @@ mod tests {
 
     #[test]
     fn an_empty_config_is_valid() {
-        let c: Config = toml::from_str("").unwrap();
+        let c: AppConfig = toml::from_str("").unwrap();
         assert!(c.theme.is_none());
     }
 
     #[test]
     fn the_context_gauge_is_on_unless_the_config_turns_it_off() {
-        let on: Config = toml::from_str("").unwrap();
+        let on: AppConfig = toml::from_str("").unwrap();
         assert!(on.status.context);
-        let also_on: Config = toml::from_str("[status]").unwrap();
+        let also_on: AppConfig = toml::from_str("[status]").unwrap();
         assert!(also_on.status.context, "a table without the key keeps the default");
-        let off: Config = toml::from_str("[status]\ncontext = false").unwrap();
+        let off: AppConfig = toml::from_str("[status]\ncontext = false").unwrap();
         assert!(!off.status.context);
     }
 
     #[test]
     fn the_default_status_is_not_written_back() {
-        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        let text = toml::to_string_pretty(&AppConfig::default()).unwrap();
         assert!(!text.contains("status"), "{text}");
-        let off = Config { status: Status { context: false }, ..Default::default() };
-        let back: Config = toml::from_str(&toml::to_string_pretty(&off).unwrap()).unwrap();
+        let off = AppConfig { status: Status { context: false }, ..Default::default() };
+        let back: AppConfig = toml::from_str(&toml::to_string_pretty(&off).unwrap()).unwrap();
         assert!(!back.status.context, "a choice to hide it survives a save");
     }
 
     #[test]
     fn unknown_keys_do_not_break_loading() {
         // A newer lrs's key must not stop an older one from starting.
-        let c: Config = toml::from_str("theme = \"nord\"\nfuture_key = 3").unwrap();
+        let c: AppConfig = toml::from_str("theme = \"nord\"\nfuture_key = 3").unwrap();
         assert_eq!(c.theme.as_deref(), Some("nord"));
     }
 
     #[test]
     fn round_trips() {
-        let c = Config { theme: Some("gruvbox-dark".into()), ..Default::default() };
+        let c = AppConfig { theme: Some("gruvbox-dark".into()), ..Default::default() };
         let s = toml::to_string_pretty(&c).unwrap();
-        let back: Config = toml::from_str(&s).unwrap();
+        let back: AppConfig = toml::from_str(&s).unwrap();
         assert_eq!(back.theme, c.theme);
     }
 
     #[test]
     fn absent_fields_are_omitted_not_written_as_null() {
-        let s = toml::to_string_pretty(&Config::default()).unwrap();
+        let s = toml::to_string_pretty(&AppConfig::default()).unwrap();
         assert!(!s.contains("theme"), "got: {s:?}");
     }
 }

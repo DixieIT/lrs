@@ -265,6 +265,8 @@ mod tests {
         }
     }
 
+    // Windows path semantics (drive letters, `\` separators, `;` in PATH).
+    #[cfg(windows)]
     #[test]
     fn two_projects_with_the_same_name_get_different_files() {
         let a = file_name(r"D:\work\api");

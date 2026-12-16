@@ -1,6 +1,7 @@
 //! Dependency-edge law over `cargo metadata --no-deps`. Every workspace crate
 //! is classified by folder; every edge is checked against EDGE_RULES.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -75,10 +76,16 @@ const EDGE_RULES: &[Rule] = &[
 ];
 
 /// File rules: checked on disk, not on edges.
-const FILE_RULES: &[(&str, &str)] = &[(
-    "C4",
-    "package src/lib.rs has `impl FunctionPlugin for` or `impl PluginManifest for` -> plugin.toml has [[registrations]]",
-)];
+const FILE_RULES: &[(&str, &str)] = &[
+    (
+        "C4",
+        "package src/lib.rs has `impl FunctionPlugin for` or `impl PluginManifest for` -> plugin.toml has [[registrations]]",
+    ),
+    (
+        "A",
+        "no struct/enum outside contracts/protocol and contracts/sdk reuses a name those crates declare pub",
+    ),
+];
 
 const PLUGIN_IMPLS: [&str; 4] = [
     "impl FunctionPlugin for",
@@ -121,6 +128,7 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
             found.extend(plugin_violations(&m.name, dir)?);
         }
     }
+    found.extend(redefinition_violations(&crates)?);
     if found.is_empty() {
         println!("architecture ok");
         return Ok(());
@@ -211,6 +219,96 @@ fn plugin_violations(name: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
     }
 }
 
+/// A: the public types of the contracts are defined once, there. Any other
+/// workspace crate that declares a struct or enum of the same name is a
+/// second definition of a contract type.
+fn redefinition_violations(crates: &[(Member, PathBuf)]) -> anyhow::Result<Vec<String>> {
+    let mut contract = BTreeSet::new();
+    for (m, dir) in crates {
+        if matches!(m.class, Class::Protocol | Class::Sdk) {
+            for file in rust_files(&dir.join("src"))? {
+                let src = read(&file)?;
+                contract.extend(type_decls(&src).into_iter().filter(|d| d.is_pub).map(|d| d.name));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (m, dir) in crates {
+        let elsewhere = !matches!(m.class, Class::Protocol | Class::Sdk | Class::Tool | Class::Unclassified);
+        if !elsewhere {
+            continue;
+        }
+        for file in rust_files(&dir.join("src"))? {
+            let src = read(&file)?;
+            let label = format!("{}: {}", m.name, file.display());
+            out.extend(redefinitions(&contract, &label, &src));
+        }
+    }
+    Ok(out)
+}
+
+/// One struct or enum declaration found by a line scan.
+#[derive(Debug, PartialEq)]
+struct TypeDecl {
+    line: usize,
+    name: String,
+    is_pub: bool,
+}
+
+/// Every `struct X` / `enum X` declared at the start of a line, pub or not.
+fn type_decls(src: &str) -> Vec<TypeDecl> {
+    let mut out = Vec::new();
+    for (i, line) in src.lines().enumerate() {
+        let mut rest = line.trim_start();
+        let mut is_pub = false;
+        if let Some(after) = rest.strip_prefix("pub ") {
+            is_pub = true;
+            rest = after.trim_start();
+        } else if rest.starts_with("pub(") {
+            // `pub(crate)` and friends are not part of the contract surface.
+            let Some(close) = rest.find(')') else { continue };
+            rest = rest[close + 1..].trim_start();
+        }
+        let Some(after) = rest.strip_prefix("struct ").or_else(|| rest.strip_prefix("enum ")) else { continue };
+        let name: String = after.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if !name.is_empty() {
+            out.push(TypeDecl { line: i + 1, name, is_pub });
+        }
+    }
+    out
+}
+
+/// Violations for each declaration in `src` whose name is a contract type.
+fn redefinitions(contract: &BTreeSet<String>, label: &str, src: &str) -> Vec<String> {
+    type_decls(src)
+        .into_iter()
+        .filter(|d| contract.contains(&d.name))
+        .map(|d| format!("A {label}:{} redefines contract type {}", d.line, d.name))
+        .collect()
+}
+
+/// All `.rs` files under `dir`, recursively, sorted.
+fn rust_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(d) = pending.pop() {
+        for entry in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+            let path = entry.with_context(|| format!("listing {}", d.display()))?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn read(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +377,34 @@ mod tests {
     fn anything_to_xtask_is_x() {
         let g = with_deps("gateway", &["protocol", "sdk", "xtask"]);
         assert!(flagged(&g, "X"));
+    }
+
+    fn contract(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_redefined_contract_type_is_flagged_pub_or_not() {
+        let src = "pub struct Other;\npub(crate) enum Message {\n    A,\n}\nstruct Tool {\n}\n";
+        let found = redefinitions(&contract(&["Message", "Tool"]), "lrs: x.rs", src);
+        assert_eq!(found, vec![
+            "A lrs: x.rs:2 redefines contract type Message".to_string(),
+            "A lrs: x.rs:5 redefines contract type Tool".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn a_type_with_a_new_name_or_a_use_is_not_a_redefinition() {
+        let src = "use protocol::Message;\nlet s = \"struct Message\";\n// pub struct Message\npub struct Local;\n";
+        assert!(redefinitions(&contract(&["Message"]), "ui: x.rs", src).is_empty());
+    }
+
+    #[test]
+    fn contract_names_are_the_pub_declarations() {
+        let decls = type_decls("pub struct A;\nstruct B;\npub enum C { X }\npub(crate) struct D;\n");
+        let pub_names: Vec<&str> = decls.iter().filter(|d| d.is_pub).map(|d| d.name.as_str()).collect();
+        assert_eq!(pub_names, vec!["A", "C"]);
+        assert_eq!(decls.len(), 4, "pub(crate) is still a declaration, not a contract name");
     }
 
     #[test]

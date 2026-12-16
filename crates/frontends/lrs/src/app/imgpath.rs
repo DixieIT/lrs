@@ -44,10 +44,8 @@ pub fn candidates(pasted: &str) -> Vec<PathBuf> {
     // One per line: Explorer's copy of several files, and every file manager
     // that writes a `text/uri-list`.
     let lines: Vec<&str> = whole.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if lines.len() > 1 {
-        if let Some(all) = all_images(&lines) {
-            return all;
-        }
+    if lines.len() > 1 && let Some(all) = all_images(&lines) {
+        return all;
     }
     // Space-separated, quoted where they need to be: dropping several files on
     // one window, and Explorer's "copy as path".
@@ -60,10 +58,8 @@ pub fn candidates(pasted: &str) -> Vec<PathBuf> {
     }
     // One path, unquoted, spaces and all — what a bare drag gives on some
     // terminals, and the only reading left once splitting has been ruled out.
-    if lines.len() == 1 {
-        if let Some(p) = as_image_path(whole) {
-            return vec![p];
-        }
+    if lines.len() == 1 && let Some(p) = as_image_path(whole) {
+        return vec![p];
     }
     Vec::new()
 }
@@ -125,12 +121,10 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' && i + 2 < b.len() && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;

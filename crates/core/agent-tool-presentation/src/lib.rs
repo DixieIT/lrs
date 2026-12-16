@@ -46,7 +46,9 @@ impl ToolPresentation for AgentToolPresentation {
         match args {
             Value::Null => format!("{name}()"),
             Value::Object(map) if map.is_empty() => format!("{name}()"),
-            other => format!("{name}({})", truncate_inline(&compact(other), 160)),
+            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
+                format!("{name}({})", truncate_inline(&compact(args), 160))
+            }
         }
     }
 
@@ -133,7 +135,7 @@ impl FunctionPlugin for AgentToolPresentationPlugin {
 fn compact(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
     }
 }
 

@@ -61,10 +61,13 @@ fn the_description_names_the_shell_and_is_pinned() {
 
 // Detection -----------------------------------------------------------------
 
+#[cfg(windows)]
 fn fake_fs<'a>(files: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
     move |p: &Path| files.iter().any(|f| Path::new(f) == p)
 }
 
+// Windows path semantics (drive letters, `\` separators, `;` in PATH).
+#[cfg(windows)]
 #[test]
 fn git_bash_is_found_from_either_git_location() {
     let bash = r"C:\Git\usr\bin\bash.exe";
@@ -79,6 +82,8 @@ fn git_bash_is_found_from_either_git_location() {
     }
 }
 
+// Windows path semantics (drive letters, `\` separators, `;` in PATH).
+#[cfg(windows)]
 #[test]
 fn without_git_the_shell_is_powershell_never_the_wsl_bash() {
     let path = std::env::join_paths([r"C:\Windows\System32"]).unwrap();

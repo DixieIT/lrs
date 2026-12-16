@@ -139,10 +139,8 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
         // Step back to the last space unless the row already ends on a word
         // boundary. Spaces of the indentation are not break points.
         let lo = start.max(indent) + 1;
-        if end < chars.len() && chars[end] != ' ' && lo < end {
-            if let Some(space) = chars[lo..end].iter().rposition(|c| *c == ' ') {
-                end = lo + space;
-            }
+        if end < chars.len() && chars[end] != ' ' && lo < end && let Some(space) = chars[lo..end].iter().rposition(|c| *c == ' ') {
+            end = lo + space;
         }
         let piece: String = chars[start..end].iter().collect();
         rows.push(if first { piece } else { format!("{}{piece}", " ".repeat(indent)) });

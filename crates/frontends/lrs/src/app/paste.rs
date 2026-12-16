@@ -104,7 +104,7 @@ impl Pastes {
             .iter()
             .filter_map(|(chip, content)| match content {
                 Content::Image(url) if prompt.contains(chip.as_str()) => Some(url.clone()),
-                _ => None,
+                Content::Image(_) | Content::Text(_) => None,
             })
             .collect()
     }
@@ -232,7 +232,7 @@ mod tests {
         let prompt = format!("solo {b}");
         assert!(!p.expand(&prompt).contains("primo"));
         assert!(p.expand(&prompt).contains("secondo"));
-        assert_eq!(a.is_empty(), false);
+        assert!(!a.is_empty());
     }
 
     #[test]

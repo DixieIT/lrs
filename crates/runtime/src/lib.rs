@@ -3,6 +3,7 @@
 mod command_bus;
 mod context;
 mod job_manager;
+mod locks;
 mod registry;
 mod widget_bus;
 

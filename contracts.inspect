@@ -26,6 +26,7 @@ F   frontend -> not tool
 X   xtask -> (no workspace crate); nothing -> xtask
 N   nothing -> frontend
 C4  package src/lib.rs has `impl FunctionPlugin for` or `impl PluginManifest for` -> plugin.toml has [[registrations]]
+A   no struct/enum outside contracts/protocol and contracts/sdk reuses a name those crates declare pub
 
 // ===== crate protocol (crates/contracts/protocol/src) =====
 
@@ -451,6 +452,7 @@ impl Disposer {
     pub fn push(&mut self, handle: RegistrationHandle) {}
     pub fn add(&mut self, handles: impl IntoIterator<Item = RegistrationHandle>) {}
 }
+pub type HookHandler = Box<dyn Fn(&dyn Any) + Send + Sync>;
 pub enum Contribution {
     Service { name: String, service: Arc<dyn Any + Send + Sync> },
     Tool { tool: Box<dyn crate::Tool> },
@@ -459,7 +461,7 @@ pub enum Contribution {
     Capability { capability: Box<dyn crate::Capability> },
     Mcp { provider: Box<dyn crate::McpProvider> },
     Skill { provider: Box<dyn crate::SkillProvider> },
-    Hook { event: &'static str, handler: Box<dyn Fn(&dyn Any) + Send + Sync> },
+    Hook { event: &'static str, handler: HookHandler },
     Gateway { gateway: Box<dyn crate::ModelGateway> },
     Runner { runner: Box<dyn crate::AgentRunner> },
 }
@@ -473,7 +475,7 @@ pub trait EffectStore: Send + Sync {
         &self,
         plugin_id: &str,
         event: &'static str,
-        handler: Box<dyn Fn(&dyn Any) + Send + Sync>,
+        handler: HookHandler,
     ) -> Result<RegistrationHandle>;
 }
 pub trait Ctx: Send + Sync {
@@ -481,10 +483,9 @@ pub trait Ctx: Send + Sync {
     fn on(
         &mut self,
         event: &'static str,
-        handler: Box<dyn Fn(&dyn Any) + Send + Sync>,
+        handler: HookHandler,
     ) -> Result<RegistrationHandle>;
     fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
-    fn declared(&self, name: &str) -> Arc<dyn Any + Send + Sync>;
 }
 #[derive(Default)]
 pub struct InjectCtx<'a> {}

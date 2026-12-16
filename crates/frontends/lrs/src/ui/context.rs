@@ -73,7 +73,8 @@ pub fn rows(lines: &[String]) -> Vec<Row> {
         if let Some(label) = line.strip_prefix("▸ ") {
             (entry, calls) = match section {
                 Part::Tools => (Part::Tools, Vec::new()),
-                _ => entry_of(label),
+                Part::Meta | Part::System | Part::Schema | Part::User | Part::Assistant
+                | Part::Call | Part::Result | Part::Section => entry_of(label),
             };
             out.push(Row::Text { text: line.clone(), part: entry, heading: true });
             continue;
@@ -85,15 +86,19 @@ pub fn rows(lines: &[String]) -> Vec<Row> {
                 Part::Schema
             }
             Part::Tools => entry,
-            _ if entry == Part::Assistant && calls.iter().any(|c| line.starts_with(&format!("  {c}("))) => Part::Call,
-            _ => entry,
+            Part::System | Part::Schema | Part::User | Part::Assistant | Part::Call
+            | Part::Result | Part::Section => {
+                if entry == Part::Assistant && calls.iter().any(|c| line.starts_with(&format!("  {c}("))) {
+                    Part::Call
+                } else {
+                    entry
+                }
+            }
         };
         out.push(Row::Text { text: line.clone(), part, heading: false });
-        if section == Part::Meta {
-            if let Some(usage) = usage(line) {
-                out.push(Row::Usage(usage.clone()));
-                out.push(Row::Spans(legend(&usage)));
-            }
+        if section == Part::Meta && let Some(usage) = usage(line) {
+            out.push(Row::Usage(usage.clone()));
+            out.push(Row::Spans(legend(&usage)));
         }
     }
     out
@@ -139,7 +144,8 @@ fn legend(usage: &[(Part, u64)]) -> Vec<(String, Part)> {
         let name = match part {
             Part::System => "system",
             Part::Tools => "tools",
-            _ => "messages",
+            Part::Meta | Part::Schema | Part::User | Part::Assistant | Part::Call | Part::Result
+            | Part::Section => "messages",
         };
         out.push((format!("{}■ ", if i == 0 { "" } else { "   " }), *part));
         out.push((format!("{name} ~{tokens}"), Part::Meta));
@@ -199,7 +205,7 @@ mod tests {
     fn part_of(rows: &[Row], text: &str) -> Part {
         rows.iter().find_map(|r| match r {
             Row::Text { text: t, part, .. } if t == text => Some(*part),
-            _ => None,
+            Row::Text { .. } | Row::Usage(_) | Row::Spans(_) => None,
         }).unwrap_or_else(|| panic!("no row {text:?}"))
     }
 
@@ -224,7 +230,7 @@ mod tests {
         assert!(rows.contains(&Row::Usage(usage.clone())));
         let legend: String = rows.iter().find_map(|r| match r {
             Row::Spans(s) => Some(s.iter().map(|(t, _)| t.as_str()).collect()),
-            _ => None,
+            Row::Text { .. } | Row::Usage(_) => None,
         }).unwrap();
         assert_eq!(legend, "■ system ~10   ■ tools ~300   ■ messages ~90");
     }

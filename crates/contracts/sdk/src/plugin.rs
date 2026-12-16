@@ -3,7 +3,7 @@
 //! A package is ONE of two mutually exclusive forms:
 //! - `Service`: a single default-exported service class (`impl Service`).
 //! - `FunctionPlugin`: named exports `NAME`, `inject`, `Config`, `apply`.
-//! Mixing the forms makes the Loader discard the function plugin's namespace.
+//!   Mixing the forms makes the Loader discard the function plugin's namespace.
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,7 @@ impl Config {
 }
 
 // ---------------------------------------------------------------------------
-// Ctx: effects, hooks, declared injections, global lookup.
+// Ctx: effects, hooks, global lookup.
 // ---------------------------------------------------------------------------
 
 pub struct RegistrationHandle {
@@ -98,6 +98,9 @@ impl Disposer {
     }
 }
 
+/// Callback of a `ctx.on` / hook subscription.
+pub type HookHandler = Box<dyn Fn(&dyn Any) + Send + Sync>;
+
 /// Contributions are effects, never direct struct mutation.
 pub enum Contribution {
     Service { name: String, service: Arc<dyn Any + Send + Sync> },
@@ -107,7 +110,7 @@ pub enum Contribution {
     Capability { capability: Box<dyn crate::Capability> },
     Mcp { provider: Box<dyn crate::McpProvider> },
     Skill { provider: Box<dyn crate::SkillProvider> },
-    Hook { event: &'static str, handler: Box<dyn Fn(&dyn Any) + Send + Sync> },
+    Hook { event: &'static str, handler: HookHandler },
     Gateway { gateway: Box<dyn crate::ModelGateway> },
     Runner { runner: Box<dyn crate::AgentRunner> },
 }
@@ -118,16 +121,15 @@ pub trait EffectStore: Send + Sync {
         &self,
         plugin_id: &str,
         event: &'static str,
-        handler: Box<dyn Fn(&dyn Any) + Send + Sync>,
+        handler: HookHandler,
     ) -> Result<RegistrationHandle>;
 }
 
 pub trait Ctx: Send + Sync {
     fn effect(&mut self, contribution: Contribution) -> Result<RegistrationHandle>;
-    fn on(&mut self, event: &'static str, handler: Box<dyn Fn(&dyn Any) + Send + Sync>)
+    fn on(&mut self, event: &'static str, handler: HookHandler)
         -> Result<RegistrationHandle>;
     fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
-    fn declared(&self, name: &str) -> Arc<dyn Any + Send + Sync>;
 }
 
 #[derive(Default)]

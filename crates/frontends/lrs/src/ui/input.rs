@@ -61,11 +61,9 @@ impl Editor {
     /// the next keystroke types over it instead of appending to it.
     pub fn complete(&mut self, s: &str) {
         self.set(s);
-        if let Some(start) = s.find('<') {
-            if let Some(end) = s[start..].find('>') {
-                self.placeholder = Some((start, start + end + 1));
-                self.cursor = start;
-            }
+        if let Some(start) = s.find('<') && let Some(end) = s[start..].find('>') {
+            self.placeholder = Some((start, start + end + 1));
+            self.cursor = start;
         }
     }
 
@@ -84,12 +82,13 @@ impl Editor {
     /// Drop the placeholder text, leaving the caret where it was. Called before
     /// any edit, so typing over it behaves like typing over a selection.
     fn consume_placeholder(&mut self) {
-        if let Some((s, e)) = self.placeholder.take() {
-            if e <= self.text.len() && self.text.is_char_boundary(s) && self.text.is_char_boundary(e)
-            {
-                self.text.replace_range(s..e, "");
-                self.cursor = s;
-            }
+        if let Some((s, e)) = self.placeholder.take()
+            && e <= self.text.len()
+            && self.text.is_char_boundary(s)
+            && self.text.is_char_boundary(e)
+        {
+            self.text.replace_range(s..e, "");
+            self.cursor = s;
         }
     }
 

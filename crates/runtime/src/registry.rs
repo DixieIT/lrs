@@ -12,6 +12,7 @@ use sdk::{
     RegistrationDecl, RegistrationHandle, ResolverManifest, Result, SkillProvider,
     PermissionCheck, SlashCommandHandler, SystemPrompt, Tool, ToolExecutor, ToolPresentation,
 };
+use crate::locks::{read, write};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,42 +46,42 @@ impl Registry {
     // ---- manifest ---------------------------------------------------------
 
     pub fn declare(&self, manifest: ResolverManifest) {
-        self.manifests.write().unwrap().insert(manifest.id.clone(), manifest);
+        write(&self.manifests).insert(manifest.id.clone(), manifest);
     }
 
     /// Provide a host dependency visible to every package as `ctx.get(name)`.
     pub fn provide(&self, name: impl Into<String>, value: Arc<dyn Any + Send + Sync>) {
-        self.dependencies.write().unwrap().insert(name.into(), value);
+        write(&self.dependencies).insert(name.into(), value);
     }
 
     pub fn dependency(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {
         match name {
-            sdk::SECRET_VAULT => self.vault.read().unwrap().as_ref().map(|v| Arc::new(v.clone()) as Arc<dyn Any + Send + Sync>),
-            sdk::CONFIG_STORE => self.config.read().unwrap().as_ref().map(|c| Arc::new(c.clone()) as Arc<dyn Any + Send + Sync>),
-            _ => self.dependencies.read().unwrap().get(name).cloned(),
+            sdk::SECRET_VAULT => read(&self.vault).as_ref().map(|v| Arc::new(v.clone()) as Arc<dyn Any + Send + Sync>),
+            sdk::CONFIG_STORE => read(&self.config).as_ref().map(|c| Arc::new(c.clone()) as Arc<dyn Any + Send + Sync>),
+            _ => read(&self.dependencies).get(name).cloned(),
         }
     }
 
     pub fn set_vault(&self, vault: Arc<dyn sdk::SecretVault>) {
-        *self.vault.write().unwrap() = Some(vault);
+        *write(&self.vault) = Some(vault);
     }
 
     pub fn set_config(&self, config: Arc<dyn sdk::ConfigStore>) {
-        *self.config.write().unwrap() = Some(config);
+        *write(&self.config) = Some(config);
     }
 
     pub fn manifests(&self) -> Vec<ResolverManifest> {
-        self.manifests.read().unwrap().values().cloned().collect()
+        read(&self.manifests).values().cloned().collect()
     }
 
     /// Whether `contribution` is declared by *this* plugin's manifest.
     fn accepts(&self, plugin_id: &str, contribution: &Contribution) -> bool {
-        let Some(manifest) = self.manifests.read().unwrap().get(plugin_id).cloned() else {
+        let Some(manifest) = read(&self.manifests).get(plugin_id).cloned() else {
             return false;
         };
         manifest.registrations.iter().any(|r| match (r, contribution) {
             (RegistrationDecl::Service { name: a }, Contribution::Service { name: b, .. }) => a == b,
-            (RegistrationDecl::Tool { name: a }, Contribution::Tool { tool }) => a == &tool.name(),
+            (RegistrationDecl::Tool { name: a }, Contribution::Tool { tool }) => a == tool.name(),
             (RegistrationDecl::Command { name: a }, Contribution::Command { handler }) => a == &handler.spec().name,
             (RegistrationDecl::Mcp { name: a }, Contribution::Mcp { provider }) => a == provider.id(),
             (RegistrationDecl::Skill { name: a }, Contribution::Skill { provider }) => a == provider.id(),
@@ -99,69 +100,69 @@ impl Registry {
     /// stable order keeps that text identical from one process to the next
     /// (and the provider's prompt cache warm).
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        let mut tools: Vec<Arc<dyn Tool>> = self.tools.read().unwrap().values().cloned().collect();
+        let mut tools: Vec<Arc<dyn Tool>> = read(&self.tools).values().cloned().collect();
         tools.sort_by(|a, b| a.name().cmp(b.name()));
         tools
     }
     pub fn command_specs(&self) -> Vec<CommandSpec> {
-        self.commands.read().unwrap().values().map(|h| h.spec()).collect()
+        read(&self.commands).values().map(|h| h.spec()).collect()
     }
     pub fn find_command(&self, name: &str) -> Option<Arc<dyn SlashCommandHandler>> {
-        self.commands.read().unwrap().get(name).cloned()
+        read(&self.commands).get(name).cloned()
     }
     pub fn capabilities(&self) -> Vec<Arc<dyn Capability>> {
-        self.capabilities.read().unwrap().values().cloned().collect()
+        read(&self.capabilities).values().cloned().collect()
     }
     pub fn mcp_providers(&self) -> Vec<Arc<dyn McpProvider>> {
-        self.mcp.read().unwrap().values().cloned().collect()
+        read(&self.mcp).values().cloned().collect()
     }
     pub fn skill_providers(&self) -> Vec<Arc<dyn SkillProvider>> {
-        self.skills.read().unwrap().values().cloned().collect()
+        read(&self.skills).values().cloned().collect()
     }
     pub fn widgets(&self) -> Vec<WidgetRow> {
-        self.widgets.read().unwrap().values().cloned().collect()
+        read(&self.widgets).values().cloned().collect()
     }
     /// The `ToolExecutor` registered as a service under `key`
     /// (`sdk::NATIVE_EXECUTOR` or `sdk::PTC_EXECUTOR`). Executor packages
     /// register an `Arc<dyn ToolExecutor>`, the same shape as the vault.
     pub fn executor(&self, key: &str) -> Option<Arc<dyn ToolExecutor>> {
-        let service = self.services.read().unwrap().get(key).cloned()?;
+        let service = read(&self.services).get(key).cloned()?;
         service.downcast_ref::<Arc<dyn ToolExecutor>>().cloned()
     }
     /// The model-facing presentation registered under `sdk::TOOL_PRESENTATION`.
     pub fn presentation(&self) -> Option<Arc<dyn ToolPresentation>> {
-        let service = self.services.read().unwrap().get(sdk::TOOL_PRESENTATION).cloned()?;
+        let service = read(&self.services).get(sdk::TOOL_PRESENTATION).cloned()?;
         service.downcast_ref::<Arc<dyn ToolPresentation>>().cloned()
     }
     /// The system prompt registered under `sdk::SYSTEM_PROMPT`, if any.
     pub fn system_prompt(&self) -> Option<Arc<dyn SystemPrompt>> {
-        let service = self.services.read().unwrap().get(sdk::SYSTEM_PROMPT).cloned()?;
+        let service = read(&self.services).get(sdk::SYSTEM_PROMPT).cloned()?;
         service.downcast_ref::<Arc<dyn SystemPrompt>>().cloned()
     }
     /// The permission closure registered under `sdk::TOOL_PERMISSION`.
     pub fn permission(&self) -> Option<Arc<PermissionCheck>> {
-        let service = self.services.read().unwrap().get(sdk::TOOL_PERMISSION).cloned()?;
+        let service = read(&self.services).get(sdk::TOOL_PERMISSION).cloned()?;
         service.downcast_ref::<Arc<PermissionCheck>>().cloned()
     }
     pub fn active_runner(&self) -> Option<Arc<dyn AgentRunner>> {
-        let id = self.active_runner.read().unwrap().clone()?;
-        self.runners.read().unwrap().get(&id).cloned()
+        let id = read(&self.active_runner).clone()?;
+        read(&self.runners).get(&id).cloned()
     }
     pub fn active_gateway(&self) -> Option<Arc<dyn ModelGateway>> {
-        let id = self.active_gateway.read().unwrap().clone()?;
-        self.gateways.read().unwrap().get(&id).cloned()
+        let id = read(&self.active_gateway).clone()?;
+        read(&self.gateways).get(&id).cloned()
     }
     pub fn select_runner(&self, id: &str) -> Result<()> {
-        if self.runners.read().unwrap().contains_key(id) {
-            *self.active_runner.write().unwrap() = Some(id.into());
+        if read(&self.runners).contains_key(id) {
+            *write(&self.active_runner) = Some(id.into());
             Ok(())
         } else {
             Err(Error::InvalidInput(format!("unknown runner {id}")))
         }
     }
     pub fn select_gateway(&self, id: &str) -> Result<()> {
-        if self.gateways.read().unwrap().contains_key(id) {
-            *self.active_gateway.write().unwrap() = Some(id.into());
+        if read(&self.gateways).contains_key(id) {
+            *write(&self.active_gateway) = Some(id.into());
             Ok(())
         } else {
             Err(Error::InvalidInput(format!("unknown gateway {id}")))
@@ -174,59 +175,59 @@ impl Registry {
         match contribution {
             Contribution::Tool { tool } => {
                 let key = tool.name().to_string();
-                self.tools.write().unwrap().insert(key.clone(), Arc::from(tool));
+                write(&self.tools).insert(key.clone(), Arc::from(tool));
                 Ok(UndoKey::Tool(key))
             }
             Contribution::Command { handler } => {
                 let key = handler.spec().name;
-                self.commands.write().unwrap().insert(key.clone(), Arc::from(handler));
+                write(&self.commands).insert(key.clone(), Arc::from(handler));
                 Ok(UndoKey::Command(key))
             }
             Contribution::Widget { widget } => {
                 let key = format!("{}:{}", widget.session_id, widget.id);
-                self.widgets.write().unwrap().insert(key.clone(), widget);
+                write(&self.widgets).insert(key.clone(), widget);
                 Ok(UndoKey::Widget(key))
             }
             Contribution::Capability { capability } => {
                 let key = capability.name().to_string();
-                self.capabilities.write().unwrap().insert(key.clone(), Arc::from(capability));
+                write(&self.capabilities).insert(key.clone(), Arc::from(capability));
                 Ok(UndoKey::Capability(key))
             }
             Contribution::Mcp { provider } => {
                 let key = provider.id().to_string();
-                self.mcp.write().unwrap().insert(key.clone(), Arc::from(provider));
+                write(&self.mcp).insert(key.clone(), Arc::from(provider));
                 Ok(UndoKey::Mcp(key))
             }
             Contribution::Skill { provider } => {
                 let key = provider.id().to_string();
-                self.skills.write().unwrap().insert(key.clone(), Arc::from(provider));
+                write(&self.skills).insert(key.clone(), Arc::from(provider));
                 Ok(UndoKey::Skill(key))
             }
             Contribution::Gateway { gateway } => {
                 let key = gateway.id().to_string();
-                let first = self.gateways.read().unwrap().is_empty();
-                self.gateways.write().unwrap().insert(key.clone(), Arc::from(gateway));
+                let first = read(&self.gateways).is_empty();
+                write(&self.gateways).insert(key.clone(), Arc::from(gateway));
                 if first {
-                    *self.active_gateway.write().unwrap() = Some(key.clone());
+                    *write(&self.active_gateway) = Some(key.clone());
                 }
                 Ok(UndoKey::Gateway(key))
             }
             Contribution::Runner { runner } => {
                 let key = runner.id().to_string();
-                let first = self.runners.read().unwrap().is_empty();
-                self.runners.write().unwrap().insert(key.clone(), Arc::from(runner));
+                let first = read(&self.runners).is_empty();
+                write(&self.runners).insert(key.clone(), Arc::from(runner));
                 if first {
-                    *self.active_runner.write().unwrap() = Some(key.clone());
+                    *write(&self.active_runner) = Some(key.clone());
                 }
                 Ok(UndoKey::Runner(key))
             }
             Contribution::Service { name, service } => {
-                self.services.write().unwrap().insert(name.clone(), service);
+                write(&self.services).insert(name.clone(), service);
                 Ok(UndoKey::Service(name))
             }
             Contribution::Hook { event, handler } => {
                 let id = self.next_hook_id.fetch_add(1, Ordering::SeqCst);
-                self.hooks.write().unwrap().insert(id, (event, Arc::from(handler)));
+                write(&self.hooks).insert(id, (event, Arc::from(handler)));
                 Ok(UndoKey::Hook(id))
             }
         }
@@ -234,34 +235,34 @@ impl Registry {
 
     fn undo(&self, key: &UndoKey) {
         match key {
-            UndoKey::Tool(k) => { self.tools.write().unwrap().remove(k); }
-            UndoKey::Command(k) => { self.commands.write().unwrap().remove(k); }
-            UndoKey::Widget(k) => { self.widgets.write().unwrap().remove(k); }
-            UndoKey::Capability(k) => { self.capabilities.write().unwrap().remove(k); }
-            UndoKey::Mcp(k) => { self.mcp.write().unwrap().remove(k); }
-            UndoKey::Skill(k) => { self.skills.write().unwrap().remove(k); }
-            UndoKey::Service(k) => { self.services.write().unwrap().remove(k); }
+            UndoKey::Tool(k) => { write(&self.tools).remove(k); }
+            UndoKey::Command(k) => { write(&self.commands).remove(k); }
+            UndoKey::Widget(k) => { write(&self.widgets).remove(k); }
+            UndoKey::Capability(k) => { write(&self.capabilities).remove(k); }
+            UndoKey::Mcp(k) => { write(&self.mcp).remove(k); }
+            UndoKey::Skill(k) => { write(&self.skills).remove(k); }
+            UndoKey::Service(k) => { write(&self.services).remove(k); }
             UndoKey::Gateway(k) => {
-                self.gateways.write().unwrap().remove(k);
-                if self.active_gateway.read().unwrap().as_deref() == Some(k.as_str()) {
-                    *self.active_gateway.write().unwrap() =
-                        self.gateways.read().unwrap().keys().next().cloned();
+                write(&self.gateways).remove(k);
+                if read(&self.active_gateway).as_deref() == Some(k.as_str()) {
+                    *write(&self.active_gateway) =
+                        read(&self.gateways).keys().next().cloned();
                 }
             }
             UndoKey::Runner(k) => {
-                self.runners.write().unwrap().remove(k);
-                if self.active_runner.read().unwrap().as_deref() == Some(k.as_str()) {
-                    *self.active_runner.write().unwrap() =
-                        self.runners.read().unwrap().keys().next().cloned();
+                write(&self.runners).remove(k);
+                if read(&self.active_runner).as_deref() == Some(k.as_str()) {
+                    *write(&self.active_runner) =
+                        read(&self.runners).keys().next().cloned();
                 }
             }
-            UndoKey::Hook(id) => { self.hooks.write().unwrap().remove(id); }
+            UndoKey::Hook(id) => { write(&self.hooks).remove(id); }
         }
     }
 
     #[cfg(test)]
     fn hook_count(&self, event: &'static str) -> usize {
-        self.hooks.read().unwrap().values().filter(|(e, _)| *e == event).count()
+        read(&self.hooks).values().filter(|(e, _)| *e == event).count()
     }
 }
 
@@ -302,10 +303,6 @@ impl Ctx for LoaderCtx {
 
     fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {
         self.registry.dependency(name)
-    }
-
-    fn declared(&self, name: &str) -> Arc<dyn Any + Send + Sync> {
-        self.get(name).unwrap_or_else(|| panic!("injection {name} was not declared"))
     }
 }
 

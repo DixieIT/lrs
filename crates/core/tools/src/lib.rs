@@ -16,6 +16,10 @@ pub const READ_FILE: &str = "read_file";
 pub const WRITE_FILE: &str = "write_file";
 pub const EDIT_FILE: &str = "edit_file";
 
+/// Most file content one `read_file` call returns. A larger file is read in
+/// ranges, so a single call cannot fill the model's context.
+const MAX_READ_BYTES: usize = 256 * 1024;
+
 /// The path argument, resolved against the turn's working directory.
 fn path_arg(args: &Value, ctx: &ToolContext) -> std::result::Result<PathBuf, String> {
     match args.get("path").and_then(Value::as_str) {
@@ -67,6 +71,13 @@ impl Tool for ReadFile {
             Err(e) => return as_output(Err(e)),
         };
         if offset.is_none() && limit.is_none() {
+            if content.len() > MAX_READ_BYTES {
+                return Ok(ToolOutput::err(format!(
+                    "file is {} bytes, over the {MAX_READ_BYTES}-byte limit for one read: \
+                     read it in ranges with offset and limit",
+                    content.len(),
+                )));
+            }
             return Ok(ToolOutput::ok(content));
         }
         Ok(match line_range(&content, offset.unwrap_or(1), limit) {
@@ -93,10 +104,29 @@ fn line_range(content: &str, offset: i64, limit: Option<i64>) -> std::result::Re
         let lines = if total == 1 { "line" } else { "lines" };
         return Err(format!("offset {offset} is past the end: the file has {total} {lines}"));
     }
-    let end = match limit {
+    let requested_end = match limit {
         Some(l) => start.saturating_add(usize::try_from(l).unwrap_or(usize::MAX)).min(total),
         None => total,
     };
+    // Whole lines only, up to the byte cap; the footer then continues from the
+    // first line left out, so the model pages on instead of losing text.
+    let mut used = 0;
+    let mut fit = 0;
+    for line in &lines[start..requested_end] {
+        used += line.len() + 1;
+        if used > MAX_READ_BYTES {
+            break;
+        }
+        fit += 1;
+    }
+    if fit == 0 {
+        return Err(format!(
+            "line {} is {} bytes, over the {MAX_READ_BYTES}-byte limit for one read",
+            start + 1,
+            lines[start].len(),
+        ));
+    }
+    let end = start + fit;
     let mut out = lines[start..end].join("\n");
     out.push_str(&format!("\n[lines {}–{end} of {total}", start + 1));
     if end < total {
@@ -396,6 +426,38 @@ mod tests {
     }
 
     #[test]
+    fn a_file_too_large_for_one_read_is_refused_with_its_size_and_the_way_out() {
+        let big = "a".repeat(MAX_READ_BYTES + 1);
+        let (_, c) = seeded(&big);
+        let out = ReadFile.execute(json!({"path": "f.txt"}), &c).unwrap();
+        assert_eq!((out.is_error, out.content.as_str()), (
+            true,
+            "file is 262145 bytes, over the 262144-byte limit for one read: read it in ranges with offset and limit",
+        ));
+    }
+
+    #[test]
+    fn a_range_of_a_large_file_is_capped_and_the_footer_continues_after_it() {
+        let line = format!("{}\n", "x".repeat(1000));
+        let (_, c) = seeded(&line.repeat(1000));
+        let out = ReadFile.execute(json!({"path": "f.txt", "offset": 1}), &c).unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let body = out.content.strip_suffix("\n[lines 1–261 of 1000; continue with offset=262]").expect("capped footer");
+        assert!(body.len() <= MAX_READ_BYTES, "{} bytes", body.len());
+        assert_eq!(body.lines().count(), 261);
+    }
+
+    #[test]
+    fn a_single_line_over_the_cap_is_refused_rather_than_looping_the_model() {
+        let (_, c) = seeded(&"y".repeat(MAX_READ_BYTES + 5));
+        let out = ReadFile.execute(json!({"path": "f.txt", "limit": 1}), &c).unwrap();
+        assert_eq!((out.is_error, out.content.as_str()), (
+            true,
+            "line 1 is 262149 bytes, over the 262144-byte limit for one read",
+        ));
+    }
+
+    #[test]
     fn a_range_outside_the_file_is_an_error_the_model_can_fix() {
         let (_, c) = seeded("only\n");
         for (args, reason) in [
@@ -410,10 +472,12 @@ mod tests {
 
     #[test]
     fn the_manifest_declares_every_tool_the_plugin_registers() {
-        let names: Vec<String> = ToolsPlugin.registrations().into_iter().map(|r| match r {
-            RegistrationDecl::Tool { name } => name,
-            other => panic!("unexpected registration {other:?}"),
-        }).collect();
+        let registrations = ToolsPlugin.registrations();
+        let total = registrations.len();
+        let names: Vec<String> = registrations.into_iter()
+            .filter_map(|r| if let RegistrationDecl::Tool { name } = r { Some(name) } else { None })
+            .collect();
+        assert_eq!(names.len(), total, "every registration is a tool");
         assert_eq!(names, [READ_FILE, WRITE_FILE, EDIT_FILE]);
     }
 }

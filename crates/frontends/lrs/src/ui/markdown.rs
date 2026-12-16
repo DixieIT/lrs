@@ -152,32 +152,26 @@ fn inline(src: &str, theme: &Theme, base: Style) -> Vec<Span<'static>> {
     while i < chars.len() {
         let c = chars[i];
         // Bold before italic: "**" must not be read as two italic markers.
-        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            if let Some(end) = find_close(&chars, i + 2, "**") {
-                flush!();
-                let text: String = chars[i + 2..end].iter().collect();
-                spans.push(Span::styled(text, base.add_modifier(Modifier::BOLD)));
-                i = end + 2;
-                continue;
-            }
+        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' && let Some(end) = find_close(&chars, i + 2, "**") {
+            flush!();
+            let text: String = chars[i + 2..end].iter().collect();
+            spans.push(Span::styled(text, base.add_modifier(Modifier::BOLD)));
+            i = end + 2;
+            continue;
         }
-        if c == '*' {
-            if let Some(end) = find_close(&chars, i + 1, "*") {
-                flush!();
-                let text: String = chars[i + 1..end].iter().collect();
-                spans.push(Span::styled(text, base.add_modifier(Modifier::ITALIC)));
-                i = end + 1;
-                continue;
-            }
+        if c == '*' && let Some(end) = find_close(&chars, i + 1, "*") {
+            flush!();
+            let text: String = chars[i + 1..end].iter().collect();
+            spans.push(Span::styled(text, base.add_modifier(Modifier::ITALIC)));
+            i = end + 1;
+            continue;
         }
-        if c == '`' {
-            if let Some(end) = find_close(&chars, i + 1, "`") {
-                flush!();
-                let text: String = chars[i + 1..end].iter().collect();
-                spans.push(Span::styled(text, Style::default().fg(theme.accent)));
-                i = end + 1;
-                continue;
-            }
+        if c == '`' && let Some(end) = find_close(&chars, i + 1, "`") {
+            flush!();
+            let text: String = chars[i + 1..end].iter().collect();
+            spans.push(Span::styled(text, Style::default().fg(theme.accent)));
+            i = end + 1;
+            continue;
         }
         buf.push(c);
         i += 1;

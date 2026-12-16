@@ -263,10 +263,10 @@ impl Picker {
     /// Put the cursor on the first selectable row and fix up the scroll offset.
     fn settle(&mut self) {
         let vis = self.filtered();
-        if let Some(first) = vis.iter().position(|&i| self.rows[i].id.is_some()) {
-            if self.sel >= vis.len() || self.rows[vis[self.sel]].id.is_none() {
-                self.sel = first;
-            }
+        if let Some(first) = vis.iter().position(|&i| self.rows[i].id.is_some())
+            && (self.sel >= vis.len() || self.rows[vis[self.sel]].id.is_none())
+        {
+            self.sel = first;
         }
         self.scroll_into_view(vis.len());
     }

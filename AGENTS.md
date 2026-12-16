@@ -46,6 +46,12 @@ crates/
 10. No `unused` prefixes, no `let _ =`, no placeholder implementations in
     production code. Tests may use mocks only under `#[cfg(test)]`. A dropped
     result is handled and says why (see `app::side::deliver`), not discarded.
+11. Enforced by tooling. Rule B (exhaustive matches: no `_` over our enums, so a
+    new variant breaks every match) and "no panics in library code" (no
+    `unwrap`/`expect`/`panic!` outside tests) are workspace clippy lints, run by
+    `cargo clippy --workspace --all-targets -- -D warnings`. Rule A (no struct or
+    enum reusing a contract type name outside `contracts/`) is checked by
+    `cargo xtask arch`.
 
 
 The TUI talks to the in-process runtime only, through `Backend`. It never

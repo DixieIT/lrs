@@ -12,6 +12,6 @@ if [ "${1:-}" = "inspect" ]; then
 fi
 
 cargo xtask verify
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 echo "verify ok"

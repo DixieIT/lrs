@@ -206,8 +206,7 @@ mod tests {
 
     #[test]
     fn a_scan_in_flight_blocks_another() {
-        let mut f = Files::default();
-        f.inflight = true;
+        let f = Files { inflight: true, ..Files::default() };
         assert!(!f.stale());
     }
 

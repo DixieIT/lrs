@@ -304,21 +304,23 @@ fn printable_text(batch: &[TermEvent]) -> Option<String> {
             rejected("ctrl chord");
             return None;
         }
-        match k.code {
-            // Shift is how a capital arrives, so it cannot disqualify a character.
-            KeyCode::Char(c) => out.push(c),
-            // Enter is CR and ctrl+enter is LF, kept apart so that replaying typed
-            // keys still tells "send" from "newline". A paste turns both into LF.
-            KeyCode::Enter if line_feed => out.push('\n'),
-            // Any other *modified* enter is a binding, not text. Shift+enter is the
-            // newline the editor inserts itself, and buffering it here replayed it
-            // as a bare enter — which submitted the message instead.
-            KeyCode::Enter if k.modifiers.is_empty() => out.push('\r'),
-            KeyCode::Tab if k.modifiers.is_empty() => out.push('\t'),
-            _ => {
-                rejected("not a character");
-                return None;
-            }
+        // Shift is how a capital arrives, so it cannot disqualify a character.
+        if let KeyCode::Char(c) = k.code {
+            out.push(c);
+        // Enter is CR and ctrl+enter is LF, kept apart so that replaying typed
+        // keys still tells "send" from "newline". A paste turns both into LF.
+        } else if k.code == KeyCode::Enter && line_feed {
+            out.push('\n');
+        // Any other *modified* enter is a binding, not text. Shift+enter is the
+        // newline the editor inserts itself, and buffering it here replayed it
+        // as a bare enter — which submitted the message instead.
+        } else if k.code == KeyCode::Enter && k.modifiers.is_empty() {
+            out.push('\r');
+        } else if k.code == KeyCode::Tab && k.modifiers.is_empty() {
+            out.push('\t');
+        } else {
+            rejected("not a character");
+            return None;
         }
     }
     (!out.is_empty()).then_some(out)
@@ -346,7 +348,12 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
         MouseEventKind::Down(MouseButton::Left) => app.begin_selection(m.column, m.row),
         MouseEventKind::Drag(MouseButton::Left) => app.drag_selection(m.column, m.row),
         MouseEventKind::Up(MouseButton::Left) => app.copy_selection(),
-        _ => {}
+        MouseEventKind::Down(_)
+        | MouseEventKind::Up(_)
+        | MouseEventKind::Drag(_)
+        | MouseEventKind::Moved
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight => {}
     }
 }
 
@@ -383,103 +390,110 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     app.selection = None;
 
     if ctrl {
-        match k.code {
-            // Escalating, like a shell: stop what's running, else throw away what
-            // you typed, and only quit once there is nothing left to interrupt.
-            // Reaching the exit therefore always takes a deliberate second press
-            // after a non-empty prompt. While a stop is already under way the
-            // second press leaves: a turn that will not stop must not hold you.
-            KeyCode::Char('c') => {
-                if app.working() && app.cancelling() {
-                    app.should_quit = true;
-                } else if app.working() {
-                    app.cancel();
-                } else if !app.ed.is_empty() {
-                    app.ed.clear();
-                } else if app.ed.shell_mode() {
-                    app.ed.leave_shell();
-                } else {
-                    app.should_quit = true;
-                }
+        // Escalating, like a shell: stop what's running, else throw away what
+        // you typed, and only quit once there is nothing left to interrupt.
+        // Reaching the exit therefore always takes a deliberate second press
+        // after a non-empty prompt. While a stop is already under way the
+        // second press leaves: a turn that will not stop must not hold you.
+        if k.code == KeyCode::Char('c') {
+            if app.working() && app.cancelling() {
+                app.should_quit = true;
+            } else if app.working() {
+                app.cancel();
+            } else if !app.ed.is_empty() {
+                app.ed.clear();
+            } else if app.ed.shell_mode() {
+                app.ed.leave_shell();
+            } else {
+                app.should_quit = true;
             }
-            KeyCode::Char('d') | KeyCode::Char('q') => app.should_quit = true,
-            KeyCode::Char('o') => {
-                app.expand_all = !app.expand_all;
-            }
-            KeyCode::Char('l') => app.to_bottom(),
-            KeyCode::Char('w') => app.ed.delete_word(),
-            KeyCode::Char('u') => app.ed.clear(),
-            // Both are LF: ^j by name, ctrl+enter as the console encodes it.
-            KeyCode::Char('j') | KeyCode::Enter => app.ed.insert('\n'),
-            // ^v mostly never gets here: Windows Terminal binds it to its own
-            // paste, and with only a picture on the clipboard that pastes nothing
-            // at all — proved with the trace, which logged the control keystroke
-            // typed straight after it and no ^v. ^p is the one that survives:
-            // Ctrl+Shift+P is the command palette, plain Ctrl+P is unbound.
-            // /image still works everywhere and needs no binding at all.
-            KeyCode::Char('v') | KeyCode::Char('p') => app.paste_image(),
-            // The bare arrows now recall history, so line-by-line scrolling moves
-            // here — pgup/pgdn still jump a screenful.
-            KeyCode::Up => app.scroll_by(-1),
-            KeyCode::Down => app.scroll_by(1),
-            _ => {}
+        } else if matches!(k.code, KeyCode::Char('d') | KeyCode::Char('q')) {
+            app.should_quit = true;
+        } else if k.code == KeyCode::Char('o') {
+            app.expand_all = !app.expand_all;
+        } else if k.code == KeyCode::Char('l') {
+            app.jump_to_bottom();
+        } else if k.code == KeyCode::Char('w') {
+            app.ed.delete_word();
+        } else if k.code == KeyCode::Char('u') {
+            app.ed.clear();
+        // Both are LF: ^j by name, ctrl+enter as the console encodes it.
+        } else if matches!(k.code, KeyCode::Char('j') | KeyCode::Enter) {
+            app.ed.insert('\n');
+        // ^v mostly never gets here: Windows Terminal binds it to its own
+        // paste, and with only a picture on the clipboard that pastes nothing
+        // at all — proved with the trace, which logged the control keystroke
+        // typed straight after it and no ^v. ^p is the one that survives:
+        // Ctrl+Shift+P is the command palette, plain Ctrl+P is unbound.
+        // /image still works everywhere and needs no binding at all.
+        } else if matches!(k.code, KeyCode::Char('v') | KeyCode::Char('p')) {
+            app.paste_image();
+        // The bare arrows now recall history, so line-by-line scrolling moves
+        // here — pgup/pgdn still jump a screenful.
+        } else if k.code == KeyCode::Up {
+            app.scroll_by(-1);
+        } else if k.code == KeyCode::Down {
+            app.scroll_by(1);
         }
         return;
     }
 
-    match k.code {
-        KeyCode::Enter if shift => app.ed.insert('\n'),
-        KeyCode::Enter => {
-            if app.menu_open() && !app.menu_exact() {
-                complete_menu(app);
-            } else {
-                app.submit();
-            }
+    if shift && k.code == KeyCode::Enter {
+        app.ed.insert('\n');
+    } else if k.code == KeyCode::Enter {
+        if app.menu_open() && !app.menu_exact() {
+            complete_menu(app);
+        } else {
+            app.submit();
         }
-        KeyCode::Tab if app.menu_open() => complete_menu(app),
-        KeyCode::Esc => {
-            if app.working() {
-                app.cancel();
-            } else if !app.ed.is_empty() {
-                app.ed.clear();
-            } else {
-                app.ed.leave_shell();
-            }
+    } else if k.code == KeyCode::Tab && app.menu_open() {
+        complete_menu(app);
+    } else if k.code == KeyCode::Esc {
+        if app.working() {
+            app.cancel();
+        } else if !app.ed.is_empty() {
+            app.ed.clear();
+        } else {
+            app.ed.leave_shell();
         }
-        KeyCode::Backspace => backspace(app),
-        KeyCode::Left => app.ed.left(),
-        KeyCode::Right => app.ed.right(),
-        KeyCode::Home => app.ed.home(),
-        KeyCode::End => app.ed.end(),
-        // The menu takes the arrows only while you are typing into it. Once the
-        // history owns the prompt they belong to the history, or recalling a
-        // command would end the walk: `/help` comes back, its own menu opens over
-        // it, and the next up arrow moves that menu instead of going further
-        // back. Editing the recalled text ends the browse and hands them over.
-        KeyCode::Up if app.menu_open() && !app.hist.browsing() => {
-            app.menu_sel = app.menu_sel.saturating_sub(1);
-        }
-        KeyCode::Down if app.menu_open() && !app.hist.browsing() => {
-            let n = app.menu_rows().len();
-            app.menu_sel = (app.menu_sel + 1).min(n.saturating_sub(1));
-        }
-        KeyCode::PageUp => app.scroll_by(-PAGE),
-        KeyCode::PageDown => app.scroll_by(PAGE),
-        KeyCode::Up => history_up(app),
-        KeyCode::Down => history_down(app),
-        // `!` on an empty prompt turns it into a command prompt instead of typing.
-        KeyCode::Char('!') if app.ed.is_empty() && !app.ed.shell_mode() => {
-            app.ed.enter_shell();
-            app.hist.stop();
-        }
-        KeyCode::Char(c) => {
-            app.ed.insert(c);
-            // Editing makes the recalled text the user's own draft.
-            app.hist.stop();
-            // The old selection is meaningless once the filter changes.
-            app.menu_sel = 0;
-        }
-        _ => {}
+    } else if k.code == KeyCode::Backspace {
+        backspace(app);
+    } else if k.code == KeyCode::Left {
+        app.ed.left();
+    } else if k.code == KeyCode::Right {
+        app.ed.right();
+    } else if k.code == KeyCode::Home {
+        app.ed.home();
+    } else if k.code == KeyCode::End {
+        app.ed.end();
+    // The menu takes the arrows only while you are typing into it. Once the
+    // history owns the prompt they belong to the history, or recalling a
+    // command would end the walk: `/help` comes back, its own menu opens over
+    // it, and the next up arrow moves that menu instead of going further
+    // back. Editing the recalled text ends the browse and hands them over.
+    } else if k.code == KeyCode::Up && app.menu_open() && !app.hist.browsing() {
+        app.menu_sel = app.menu_sel.saturating_sub(1);
+    } else if k.code == KeyCode::Down && app.menu_open() && !app.hist.browsing() {
+        let n = app.menu_rows().len();
+        app.menu_sel = (app.menu_sel + 1).min(n.saturating_sub(1));
+    } else if k.code == KeyCode::PageUp {
+        app.scroll_by(-PAGE);
+    } else if k.code == KeyCode::PageDown {
+        app.scroll_by(PAGE);
+    } else if k.code == KeyCode::Up {
+        history_up(app);
+    } else if k.code == KeyCode::Down {
+        history_down(app);
+    // `!` on an empty prompt turns it into a command prompt instead of typing.
+    } else if k.code == KeyCode::Char('!') && app.ed.is_empty() && !app.ed.shell_mode() {
+        app.ed.enter_shell();
+        app.hist.stop();
+    } else if let KeyCode::Char(c) = k.code {
+        app.ed.insert(c);
+        // Editing makes the recalled text the user's own draft.
+        app.hist.stop();
+        // The old selection is meaningless once the filter changes.
+        app.menu_sel = 0;
     }
 }
 
@@ -554,34 +568,49 @@ fn handle_overlay(app: &mut App, k: KeyEvent, ctrl: bool) {
         }
         return;
     }
-    match k.code {
-        KeyCode::Esc => app.close_overlay(),
-        KeyCode::Enter => app.overlay_submit(),
-        _ => match app.overlay.as_mut() {
-            Some(Overlay::Pick(p)) => match k.code {
-                KeyCode::Up => p.up(),
-                KeyCode::Down => p.down(),
-                KeyCode::Backspace => p.backspace(),
-                KeyCode::Char(c) => p.insert(c),
-                _ => {}
-            },
-            Some(Overlay::Ask(a)) => match k.code {
-                KeyCode::Backspace => a.backspace(),
-                KeyCode::Char(c) => a.insert(c),
-                _ => {}
-            },
-            Some(Overlay::View(v)) => match k.code {
-                KeyCode::Up | KeyCode::Char('k') => v.up(),
-                KeyCode::Down | KeyCode::Char('j') => v.down(),
-                KeyCode::PageUp => v.page_up(),
-                KeyCode::PageDown | KeyCode::Char(' ') => v.page_down(),
-                KeyCode::Home | KeyCode::Char('g') => v.home(),
-                KeyCode::End | KeyCode::Char('G') => v.end(),
-                KeyCode::Char('q') => app.close_overlay(),
-                _ => {}
-            },
+    if k.code == KeyCode::Esc {
+        app.close_overlay();
+    } else if k.code == KeyCode::Enter {
+        app.overlay_submit();
+    } else {
+        match app.overlay.as_mut() {
+            Some(Overlay::Pick(p)) => {
+                if k.code == KeyCode::Up {
+                    p.up();
+                } else if k.code == KeyCode::Down {
+                    p.down();
+                } else if k.code == KeyCode::Backspace {
+                    p.backspace();
+                } else if let KeyCode::Char(c) = k.code {
+                    p.insert(c);
+                }
+            }
+            Some(Overlay::Ask(a)) => {
+                if k.code == KeyCode::Backspace {
+                    a.backspace();
+                } else if let KeyCode::Char(c) = k.code {
+                    a.insert(c);
+                }
+            }
+            Some(Overlay::View(v)) => {
+                if matches!(k.code, KeyCode::Up | KeyCode::Char('k')) {
+                    v.up();
+                } else if matches!(k.code, KeyCode::Down | KeyCode::Char('j')) {
+                    v.down();
+                } else if k.code == KeyCode::PageUp {
+                    v.page_up();
+                } else if matches!(k.code, KeyCode::PageDown | KeyCode::Char(' ')) {
+                    v.page_down();
+                } else if matches!(k.code, KeyCode::Home | KeyCode::Char('g')) {
+                    v.home();
+                } else if matches!(k.code, KeyCode::End | KeyCode::Char('G')) {
+                    v.end();
+                } else if k.code == KeyCode::Char('q') {
+                    app.close_overlay();
+                }
+            }
             None => {}
-        },
+        }
     }
 }
 
@@ -987,12 +1016,13 @@ pub(crate) mod tests {
         let batch = console_paste("Ciao");
         let shifted: Vec<TermEvent> = batch
             .into_iter()
-            .map(|e| match e {
-                TermEvent::Key(mut k) => {
+            .map(|e| {
+                if let TermEvent::Key(mut k) = e {
                     k.modifiers = KeyModifiers::SHIFT;
                     TermEvent::Key(k)
+                } else {
+                    e
                 }
-                other => other,
             })
             .collect();
         assert_eq!(printable_text(&shifted).as_deref(), Some("Ciao"));

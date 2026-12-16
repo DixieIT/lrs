@@ -27,9 +27,12 @@ impl LocalFs {
 
     /// An existing path, resolved and confined to the root.
     fn existing(&self, path: &Path) -> Result<PathBuf> {
-        let resolved = path.canonicalize().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::InvalidInput(format!("{} does not exist", path.display())),
-            _ => Error::Unavailable(format!("{}: {e}", path.display())),
+        let resolved = path.canonicalize().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::InvalidInput(format!("{} does not exist", path.display()))
+            } else {
+                Error::Unavailable(format!("{}: {e}", path.display()))
+            }
         })?;
         if resolved.starts_with(&self.root) { Ok(resolved) } else { Err(Self::outside(path)) }
     }
@@ -71,9 +74,12 @@ impl FsPort for LocalFs {
                 "{} is {size} bytes; files over {MAX_READ_BYTES} bytes are not read", path.display()
             )));
         }
-        std::fs::read_to_string(&file).map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidData => Error::InvalidInput(format!("{} is not UTF-8 text", path.display())),
-            _ => io(path, e),
+        std::fs::read_to_string(&file).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                Error::InvalidInput(format!("{} is not UTF-8 text", path.display()))
+            } else {
+                io(path, e)
+            }
         })
     }
 

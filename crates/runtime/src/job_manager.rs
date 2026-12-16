@@ -5,8 +5,9 @@ use sdk::SessionStore;
 use protocol::{Effort, Event, JobId, Role, SessionId};
 use sdk::{Error, EventSink, FsPort, Result, ToolContext, TurnControl, TurnContext};
 use std::collections::HashMap;
+use crate::locks::{lock, read, write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// Per-job control handle handed to the frontend.
 #[derive(Clone, Default)]
@@ -20,7 +21,7 @@ impl TurnController {
         self.cancelled.store(true, Ordering::SeqCst);
     }
     pub fn steer(&self, text: String) {
-        self.steers.lock().unwrap().push(text);
+        lock(&self.steers).push(text);
     }
     /// The shared flag itself, so `ToolContext` can capture it directly
     /// instead of allocating a new controller view on every invocation.
@@ -45,19 +46,22 @@ impl TurnControl for ControllerView {
         self.cancelled.load(Ordering::SeqCst)
     }
     fn take_steers(&self) -> Vec<String> {
-        std::mem::take(&mut *self.steers.lock().unwrap())
+        std::mem::take(&mut *lock(&self.steers))
     }
 }
 
 /// A cancellable subscription. Dropping it removes the listener from the bus.
 pub struct Subscription {
     id: u64,
-    bus: Arc<EventBus>,
+    /// Weak: a subscription outliving its bus has nothing left to remove.
+    bus: Weak<EventBus>,
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.bus.unsubscribe(self.id);
+        if let Some(bus) = self.bus.upgrade() {
+            bus.unsubscribe(self.id);
+        }
     }
 }
 
@@ -69,10 +73,12 @@ impl Drop for Subscription {
 /// into another job's stream.
 pub struct EventBus {
     next_id: AtomicU64,
-    listeners: RwLock<HashMap<u64, Box<dyn Fn(Event) + Send + Sync>>>,
+    listeners: RwLock<HashMap<u64, Listener>>,
     history: Option<RwLock<Vec<Event>>>,
-    self_ref: std::sync::Weak<EventBus>,
+    self_ref: Weak<EventBus>,
 }
+
+type Listener = Box<dyn Fn(Event) + Send + Sync>;
 
 impl EventBus {
     fn shared(replay: bool) -> Arc<Self> {
@@ -88,29 +94,28 @@ impl EventBus {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         // Hold the history lock while registering, so an event emitted
         // concurrently is either replayed or delivered live, never both or neither.
-        let history = self.history.as_ref().map(|h| h.read().unwrap());
+        let history = self.history.as_ref().map(read);
         if let Some(events) = &history {
             for event in events.iter() { f(event.clone()); }
         }
-        self.listeners.write().unwrap().insert(id, Box::new(f));
+        write(&self.listeners).insert(id, Box::new(f));
         drop(history);
-        let bus = self.self_ref.upgrade().expect("EventBus is only built inside an Arc");
-        Subscription { id, bus }
+        Subscription { id, bus: self.self_ref.clone() }
     }
 
     fn unsubscribe(&self, id: u64) {
-        self.listeners.write().unwrap().remove(&id);
+        write(&self.listeners).remove(&id);
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.listeners.read().unwrap().len()
+        read(&self.listeners).len()
     }
 }
 
 impl EventSink for EventBus {
     fn emit(&self, event: Event) {
-        let history = self.history.as_ref().map(|h| h.write().unwrap());
-        let guard = self.listeners.read().unwrap();
+        let history = self.history.as_ref().map(write);
+        let guard = read(&self.listeners);
         for l in guard.values() {
             l(event.clone());
         }
@@ -190,13 +195,13 @@ impl JobManager {
         if self.registry.executor(key).is_none() {
             return Err(Error::InvalidInput(format!("no executor registered as {key}")));
         }
-        *self.executor_key.write().unwrap() = key.to_string();
+        *write(&self.executor_key) = key.to_string();
         Ok(())
     }
 
     /// The executor new turns use: its service key and the port itself.
     pub fn executor(&self) -> Result<(String, Arc<dyn sdk::ToolExecutor>)> {
-        let key = self.executor_key.read().unwrap().clone();
+        let key = read(&self.executor_key).clone();
         let executor = self.registry.executor(&key)
             .ok_or_else(|| Error::Unavailable(format!("no executor registered as {key}")))?;
         Ok((key, executor))
@@ -244,20 +249,20 @@ impl JobManager {
     /// The events of one job, replayed from its start to a late subscriber.
     /// Kept after the job ends until `forget` is called.
     pub fn job_events(&self, job_id: &str) -> Option<Arc<EventBus>> {
-        self.job_events.read().unwrap().get(job_id).cloned()
+        read(&self.job_events).get(job_id).cloned()
     }
 
     /// Drop a finished job's event log once its frontend has consumed it.
     pub fn forget(&self, job_id: &str) {
-        self.job_events.write().unwrap().remove(job_id);
+        write(&self.job_events).remove(job_id);
     }
 
     pub fn control(&self, job_id: &str) -> Option<TurnController> {
-        self.controls.read().unwrap().get(job_id).cloned()
+        read(&self.controls).get(job_id).cloned()
     }
 
     pub fn active_jobs(&self) -> usize {
-        self.controls.read().unwrap().len()
+        read(&self.controls).len()
     }
 
     /// Run one turn. The runner is chosen from the registry; the runtime itself
@@ -297,9 +302,9 @@ impl JobManager {
             cancellation_token: Arc::new(move || cancellation.load(Ordering::SeqCst)),
             fs: self.fs.clone(),
         };
-        self.controls.write().unwrap().insert(job_id.clone(), controller.clone());
+        write(&self.controls).insert(job_id.clone(), controller.clone());
         let job_bus = EventBus::shared(true);
-        self.job_events.write().unwrap().insert(job_id.clone(), job_bus.clone());
+        write(&self.job_events).insert(job_id.clone(), job_bus.clone());
 
         let session_id_owned = SessionId::new(session_id);
         let cwd_owned = cwd.to_string();
@@ -332,7 +337,7 @@ impl JobManager {
             let outcome = outcome.and(recorder.flush());
             // The controller goes before the terminal event, so a frontend
             // that sees JobFinished never finds the job still controllable.
-            controls.write().unwrap().remove(&jid);
+            write(&controls).remove(&jid);
 
             match outcome {
                 Ok(()) => events.emit(Event::JobFinished {
@@ -369,7 +374,7 @@ impl<'a> RecordingSink<'a> {
     }
     /// A message that could not be persisted fails the job rather than vanishing.
     fn flush(&self) -> Result<()> {
-        match self.failed.lock().unwrap().take() {
+        match lock(&self.failed).take() {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -378,10 +383,10 @@ impl<'a> RecordingSink<'a> {
 
 impl EventSink for RecordingSink<'_> {
     fn emit(&self, event: Event) {
-        if let Event::MessageAdded { message } = &event {
-            if let Err(e) = self.sessions.append(self.session_id, message.clone()) {
-                self.failed.lock().unwrap().get_or_insert(e);
-            }
+        if let Event::MessageAdded { message } = &event
+            && let Err(e) = self.sessions.append(self.session_id, message.clone())
+        {
+            lock(&self.failed).get_or_insert(e);
         }
         self.inner.emit(event);
     }
@@ -598,9 +603,10 @@ mod tests {
         let sub = jobs.job_events(second.as_str()).unwrap()
             .subscribe(move |e| sink.lock().unwrap().push(e));
         drop(sub);
-        let finished: Vec<JobId> = seen.lock().unwrap().iter().filter_map(|e| match e {
-            Event::JobFinished { job_id, .. } => Some(job_id.clone()),
-            _ => None,
+        let finished: Vec<JobId> = seen.lock().unwrap().iter().filter_map(|e| if let Event::JobFinished { job_id, .. } = e {
+            Some(job_id.clone())
+        } else {
+            None
         }).collect();
         assert_eq!(finished, vec![second.clone()]);
         jobs.forget(first.as_str());

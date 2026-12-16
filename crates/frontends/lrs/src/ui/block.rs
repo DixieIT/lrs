@@ -73,7 +73,7 @@ impl Block {
                 s.push_str(chunk);
                 true
             }
-            _ => false,
+            Block::User(_) | Block::Tool { .. } | Block::Notice { .. } | Block::Banner { .. } => false,
         }
     }
 

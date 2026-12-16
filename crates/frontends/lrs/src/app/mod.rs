@@ -160,7 +160,7 @@ pub struct App {
     side_rx: Receiver<Side>,
     model_override: Option<String>,
     effort: Option<Effort>,
-    cfg: config::Config,
+    cfg: config::AppConfig,
 
     /// Bumped by `touch()` on every content change; the wrap cache keys off it.
     revision: u64,
@@ -287,11 +287,11 @@ impl App {
         // Don't stack a notice on top of itself. Anything driven by a keystroke
         // can fire many times in a row, and a screenful of the same warning
         // buries the conversation it was meant to annotate.
-        if let Some(Block::Notice { text: last, .. }) = self.blocks.last() {
-            if *last == text {
-                self.follow = true;
-                return;
-            }
+        if let Some(Block::Notice { text: last, .. }) = self.blocks.last()
+            && *last == text
+        {
+            self.follow = true;
+            return;
         }
         self.blocks.push(Block::Notice { text, level });
         self.follow = true;
@@ -1103,14 +1103,14 @@ impl App {
             *slot_failed = failed;
             *took = started.map(|at| at.elapsed());
         }
-        if let Ok(ShellResult::Finished { .. }) = result {
-            if job.to_model {
-                self.shell_ran.push(shell::Ran { command: job.command, output: text });
-                // The output is the message: send it now instead of waiting for
-                // the next one. While a turn runs it is kept for the next turn.
-                if !self.busy() {
-                    self.send_turn(String::new(), false);
-                }
+        if let Ok(ShellResult::Finished { .. }) = result
+            && job.to_model
+        {
+            self.shell_ran.push(shell::Ran { command: job.command, output: text });
+            // The output is the message: send it now instead of waiting for
+            // the next one. While a turn runs it is kept for the next turn.
+            if !self.busy() {
+                self.send_turn(String::new(), false);
             }
         }
         self.follow = true;
@@ -1215,7 +1215,8 @@ impl App {
                         Some(Overlay::Pick(ref p)) if p.loading => match p.kind {
                             picker::Kind::Model => Some(self.model_rows()),
                             picker::Kind::Provider => Some(self.provider_rows()),
-                            _ => None,
+                            picker::Kind::Effort | picker::Kind::Theme
+                            | picker::Kind::Registry { .. } | picker::Kind::Help => None,
                         },
                         _ => None,
                     };
@@ -1290,7 +1291,9 @@ impl App {
                                 picker::Kind::Registry { plugins } => {
                                     Some(self.registry_rows(plugins))
                                 }
-                                _ => None,
+                                picker::Kind::Model | picker::Kind::Provider
+                                | picker::Kind::Effort | picker::Kind::Theme
+                                | picker::Kind::Help => None,
                             },
                             _ => None,
                         };
@@ -1568,7 +1571,7 @@ impl App {
         }
     }
 
-    pub fn to_bottom(&mut self) {
+    pub fn jump_to_bottom(&mut self) {
         self.follow = true;
     }
 
@@ -1635,10 +1638,10 @@ impl App {
     const TOAST_TTL: Duration = Duration::from_secs(2);
 
     fn expire_toast(&mut self) {
-        if let Some((_, at)) = self.toast {
-            if at.elapsed() > Self::TOAST_TTL {
-                self.toast = None;
-            }
+        if let Some((_, at)) = self.toast
+            && at.elapsed() > Self::TOAST_TTL
+        {
+            self.toast = None;
         }
     }
 }
@@ -2045,7 +2048,7 @@ mod tests {
         assert!(a.follow);
         a.scroll_by(-3);
         assert!(!a.follow);
-        a.to_bottom();
+        a.jump_to_bottom();
         assert!(a.follow);
     }
 
@@ -2686,7 +2689,8 @@ mod tests {
             .rev()
             .find_map(|b| match b {
                 Block::User(t) => Some(t.clone()),
-                _ => None,
+                Block::Assistant(_) | Block::Thinking(_) | Block::Tool { .. }
+                | Block::Notice { .. } | Block::Banner { .. } => None,
             })
             .expect("nothing echoed");
         assert!(echo.starts_with("spiega riga 1\nriga 2\nriga 3"), "got {echo:?}");
@@ -2979,7 +2983,8 @@ mod tests {
         keys::tests::press_enter(&mut a);
         let sent = a.blocks.iter().rev().find_map(|b| match b {
             Block::User(text) => Some(text.clone()),
-            _ => None,
+            Block::Assistant(_) | Block::Thinking(_) | Block::Tool { .. }
+            | Block::Notice { .. } | Block::Banner { .. } => None,
         });
         assert_eq!(sent.as_deref(), Some("spiega @src/main.rs"));
     }

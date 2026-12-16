@@ -6,7 +6,17 @@ use protocol::{Role, SessionId, SessionMessage, SessionRow};
 use sdk::{Error, Result, SessionStore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Lock access that survives poisoning: a panic in one call must not make
+/// every later call fail, and the map is still consistent to read.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Default)]
 pub struct InMemorySessionStore {
@@ -20,7 +30,7 @@ impl SessionStore for InMemorySessionStore {
         let row = SessionRow {
             id: new_session_id(), cwd: cwd.into(), title: None, created_at: now, updated_at: now, message_count: 0,
         };
-        self.sessions.write().unwrap().insert(row.id.clone(), (row.clone(), Vec::new()));
+        write(&self.sessions).insert(row.id.clone(), (row.clone(), Vec::new()));
         Ok(row)
     }
 
@@ -35,7 +45,7 @@ impl SessionStore for InMemorySessionStore {
     /// A message without an id gets one; a tool result keeps the id of the
     /// call it answers, which the next request sends back to the provider.
     fn append(&self, session_id: &str, mut message: SessionMessage) -> Result<()> {
-        let mut sessions = self.sessions.write().unwrap();
+        let mut sessions = write(&self.sessions);
         let (row, messages) = sessions.get_mut(session_id)
             .ok_or_else(|| Error::InvalidInput(format!("unknown session {session_id}")))?;
         if message.id.is_empty() {
@@ -55,11 +65,11 @@ impl SessionStore for InMemorySessionStore {
     }
 
     fn history(&self, session_id: &str) -> Result<Vec<SessionMessage>> {
-        Ok(self.sessions.read().unwrap().get(session_id).map(|(_, m)| m.clone()).unwrap_or_default())
+        Ok(read(&self.sessions).get(session_id).map(|(_, m)| m.clone()).unwrap_or_default())
     }
 
     fn list(&self, cwd: Option<&str>) -> Result<Vec<SessionRow>> {
-        let mut rows: Vec<SessionRow> = self.sessions.read().unwrap().values()
+        let mut rows: Vec<SessionRow> = read(&self.sessions).values()
             .filter(|(r, _)| cwd.is_none_or(|c| r.cwd == c))
             .map(|(r, _)| r.clone())
             .collect();

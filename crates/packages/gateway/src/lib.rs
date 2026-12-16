@@ -122,10 +122,10 @@ impl Gateway {
     /// carries no sizes, but `/props` says it, and it is the size in use, not the
     /// one the model was trained for.
     fn llamacpp_window(&self, endpoint: &Endpoint) -> u64 {
-        if let Some((at, n)) = self.windows.lock().unwrap().get(&endpoint.name) {
-            if at.elapsed() < CACHE_TTL {
-                return *n;
-            }
+        if let Some((at, n)) = self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&endpoint.name)
+            && at.elapsed() < CACHE_TTL
+        {
+            return *n;
         }
         let root = endpoint.base_url.trim_end_matches('/').trim_end_matches("/v1");
         let n = self.agent(CONNECT_TIMEOUT).ok()
@@ -133,12 +133,12 @@ impl Gateway {
             .and_then(|mut r| r.body_mut().read_to_string().ok())
             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
             .map_or(0, |props| props_window(&props));
-        self.windows.lock().unwrap().insert(endpoint.name.clone(), (Instant::now(), n));
+        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(endpoint.name.clone(), (Instant::now(), n));
         n
     }
 
     fn key(&self, provider: &str) -> Result<String> {
-        if let Some(k) = self.keys.lock().unwrap().get(provider) {
+        if let Some(k) = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(provider) {
             return Ok(k.clone());
         }
         match self.secrets.get(&format!("{PROVIDER_KEY_PREFIX}{provider}"))? {
@@ -152,10 +152,11 @@ impl Gateway {
     /// `openai/x` and `anthropic/x` are also OpenRouter ids: they go to the
     /// provider directly only when that provider has a key, else to OpenRouter.
     fn resolve_provider(&self, model: &str) -> Result<&Endpoint> {
-        if let Some((provider, _)) = model.split_once('/') {
-            if self.endpoints.iter().any(|e| e.name == provider) && self.key(provider).is_ok() {
-                return self.endpoint(provider);
-            }
+        if let Some((provider, _)) = model.split_once('/')
+            && self.endpoints.iter().any(|e| e.name == provider)
+            && self.key(provider).is_ok()
+        {
+            return self.endpoint(provider);
         }
         self.endpoint("openrouter")
     }
@@ -187,10 +188,10 @@ impl ModelGateway for Gateway {
     }
 
     fn models(&self) -> Result<Vec<ModelInfo>> {
-        if let Some((at, cached)) = self.catalog.read().unwrap().as_ref() {
-            if at.elapsed() < CACHE_TTL {
-                return Ok(cached.clone());
-            }
+        if let Some((at, cached)) = self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(cached.clone());
         }
         let mut out = Vec::new();
         let mut last_error = None;
@@ -228,7 +229,7 @@ impl ModelGateway for Gateway {
         if out.is_empty() {
             return Err(last_error.unwrap_or(Error::Unavailable("no model catalog".into())));
         }
-        *self.catalog.write().unwrap() = Some((Instant::now(), out.clone()));
+        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), out.clone()));
         Ok(out)
     }
 
@@ -242,14 +243,14 @@ impl ModelGateway for Gateway {
         let response = authorized(self.agent(CONNECT_TIMEOUT)?.get(&url), key).call();
         if let Err(e) = response {
             let err = http_error(e);
-            return match err {
-                Error::AuthRequired { .. } => Err(Error::AuthRequired { provider: provider.into() }),
-                other => Err(other),
-            };
+            if matches!(err, Error::AuthRequired { .. }) {
+                return Err(Error::AuthRequired { provider: provider.into() });
+            }
+            return Err(err);
         }
         self.secrets.set(&format!("{PROVIDER_KEY_PREFIX}{provider}"), key)?;
-        self.keys.lock().unwrap().insert(provider.into(), key.into());
-        *self.catalog.write().unwrap() = None;
+        self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(provider.into(), key.into());
+        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 
@@ -439,8 +440,10 @@ impl SseParser {
                     if let Some(t) = delta["content"].as_str() {
                         out.extend(self.content(t).into_iter().map(Ok));
                     }
-                    if let Some(t) = delta["reasoning_content"].as_str() {
-                        if !t.is_empty() { out.push(Ok(Chunk::Thinking(t.into()))); }
+                    if let Some(t) = delta["reasoning_content"].as_str()
+                        && !t.is_empty()
+                    {
+                        out.push(Ok(Chunk::Thinking(t.into())));
                     }
                     if let Some(calls) = delta["tool_calls"].as_array() {
                         for call in calls {
@@ -467,10 +470,10 @@ impl SseParser {
                 match value["type"].as_str().unwrap_or_default() {
                     "content_block_delta" => {
                         let d = &value["delta"];
-                        if d["type"].as_str() == Some("text_delta") {
-                            if let Some(t) = d["text"].as_str() {
-                                out.push(Ok(Chunk::TextDelta(t.into())));
-                            }
+                        if d["type"].as_str() == Some("text_delta")
+                            && let Some(t) = d["text"].as_str()
+                        {
+                            out.push(Ok(Chunk::TextDelta(t.into())));
                         }
                     }
                     "message_delta" => {
@@ -698,18 +701,15 @@ fn map_provider_error(value: &Value) -> Error {
 }
 
 fn http_error(error: ureq::Error) -> Error {
-    match error {
-        ureq::Error::StatusCode(code) if code == 401 || code == 403 => {
-            Error::AuthRequired { provider: "provider".into() }
+    if let ureq::Error::StatusCode(code) = &error {
+        match *code {
+            401 | 403 => return Error::AuthRequired { provider: "provider".into() },
+            429 => return Error::RateLimited { provider: "provider".into(), retry_after: None },
+            400..=499 => return Error::InvalidInput(format!("provider rejected request ({code})")),
+            _ => {}
         }
-        ureq::Error::StatusCode(code) if code == 429 => {
-            Error::RateLimited { provider: "provider".into(), retry_after: None }
-        }
-        ureq::Error::StatusCode(code) if code >= 400 && code < 500 => {
-            Error::InvalidInput(format!("provider rejected request ({code})"))
-        }
-        other => Error::Unavailable(other.to_string()),
     }
+    Error::Unavailable(error.to_string())
 }
 
 /// `/model <ref>` — validates against the live catalog and persists the choice.
@@ -1128,7 +1128,7 @@ mod tests {
             match chunk {
                 Chunk::TextDelta(t) => text.push_str(&t),
                 Chunk::Thinking(t) => thinking.push_str(&t),
-                _ => {}
+                Chunk::ToolCallChunk { .. } | Chunk::Usage { .. } | Chunk::Done | Chunk::Idle => {}
             }
         }
         (text, thinking)
@@ -1165,12 +1165,12 @@ mod tests {
     #[derive(Default)]
     struct Mem(Mutex<HashMap<String, String>>);
     impl SecretVault for Mem {
-        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap().get(k).cloned()) }
-        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap().insert(k.into(), v.into()); Ok(()) }
+        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
+        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
     }
     impl ConfigStore for Mem {
-        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap().get(k).cloned()) }
-        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap().insert(k.into(), v.into()); Ok(()) }
+        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
+        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
     }
 
     #[test]

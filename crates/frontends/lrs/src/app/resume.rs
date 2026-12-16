@@ -111,7 +111,8 @@ mod tests {
                 assert!(title.contains("bash"), "got {title:?}");
                 assert_eq!(body.as_deref(), Some("README.md"));
             }
-            other => panic!("expected a tool block, got {other:?}"),
+            Block::User(_) | Block::Assistant(_) | Block::Thinking(_) | Block::Notice { .. }
+            | Block::Banner { .. } => panic!("expected a tool block, got {:?}", b[1]),
         }
     }
 
@@ -129,7 +130,8 @@ mod tests {
             .iter()
             .filter_map(|x| match x {
                 Block::Tool { body, .. } => Some(body.as_deref()),
-                _ => None,
+                Block::User(_) | Block::Assistant(_) | Block::Thinking(_) | Block::Notice { .. }
+                | Block::Banner { .. } => None,
             })
             .collect();
         assert_eq!(bodies, vec![Some("contenuto a"), Some("contenuto b")]);

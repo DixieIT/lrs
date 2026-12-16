@@ -162,25 +162,23 @@ pub fn load_all() -> (BTreeMap<String, Theme>, Vec<String>) {
             Err(e) => errors.push(format!("built-in theme {name}: {e}")),
         }
     }
-    if let Some(dir) = themes_dir() {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                    continue;
+    if let Some(dir) = themes_dir() && let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            match std::fs::read_to_string(&path).map_err(anyhow::Error::from)
+                .and_then(|txt| Theme::from_toml(&txt, &stem))
+            {
+                Ok(t) => {
+                    out.insert(stem, t);
                 }
-                let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                match std::fs::read_to_string(&path).map_err(anyhow::Error::from)
-                    .and_then(|txt| Theme::from_toml(&txt, &stem))
-                {
-                    Ok(t) => {
-                        out.insert(stem, t);
-                    }
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
-                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
         }
     }

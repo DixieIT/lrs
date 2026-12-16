@@ -309,12 +309,9 @@ struct Script {
 impl Script {
     fn run(self, to_host: Sender<Request>, from_host: Receiver<Reply>) {
         let outcome = self.evaluate(to_host.clone(), from_host);
-        match to_host.send(Request::Done(outcome)) {
-            Ok(()) => {}
-            // The caller stopped waiting and already reported a timeout:
-            // there is nobody left to tell.
-            Err(mpsc::SendError(_)) => {}
-        }
+        // The caller stopped waiting and already reported a timeout when this
+        // fails: there is nobody left to tell, so the error is deliberately dropped.
+        if let Err(mpsc::SendError(_)) = to_host.send(Request::Done(outcome)) {}
     }
 
     fn evaluate(&self, to_host: Sender<Request>, from_host: Receiver<Reply>) -> Outcome {
