@@ -225,7 +225,7 @@ pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use mcp::McpProvider;
 pub use plugin::{
-    Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, RegistrationDecl,
+    Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl,
     RegistrationHandle, ResolverManifest,
 };
 pub use runner::{AgentRunner, TurnContext, TurnControl};
@@ -473,19 +473,6 @@ pub enum Contribution {
     Gateway { gateway: Box<dyn crate::ModelGateway> },
     Runner { runner: Box<dyn crate::AgentRunner> },
 }
-pub trait EffectStore: Send + Sync {
-    fn apply(
-        &self,
-        plugin_id: &str,
-        contribution: Contribution,
-    ) -> Result<RegistrationHandle>;
-    fn subscribe(
-        &self,
-        plugin_id: &str,
-        event: &'static str,
-        handler: HookHandler,
-    ) -> Result<RegistrationHandle>;
-}
 pub trait Ctx: Send + Sync {
     fn effect(&mut self, contribution: Contribution) -> Result<RegistrationHandle>;
     fn on(
@@ -662,7 +649,7 @@ impl Runtime {
     pub fn plugin_manifests(&self) -> Vec<ResolverManifest> {}
     pub fn fork(&mut self, plugin_id: &str, config: Config) -> Result<InstanceId> {}
     pub fn dispose(&mut self, id: &InstanceId) -> Result<()> {}
-    pub fn reload(&mut self, config: &Config) {}
+    pub fn reload(&mut self) {}
     pub fn instances(&self) -> Vec<InstanceStatus> {}
     pub fn cycles(&self) -> Vec<Vec<InstanceId>> {}
 }
@@ -791,7 +778,7 @@ impl Lifecycle {
     ) -> InstanceId {}
     pub fn fork(&mut self, plugin_id: &str, config: Config) -> Result<InstanceId> {}
     pub fn remove(&mut self, id: InstanceId) -> Result<()> {}
-    pub fn reset(&mut self, config: &Config) {}
+    pub fn reset(&mut self) {}
     pub fn reconcile(&mut self) {}
     pub fn statuses(&self) -> Vec<InstanceStatus> {}
     pub fn cycles(&self) -> Vec<Vec<InstanceId>> {}

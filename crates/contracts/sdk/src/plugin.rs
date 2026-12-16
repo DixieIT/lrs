@@ -106,16 +106,6 @@ pub enum Contribution {
     Runner { runner: Box<dyn crate::AgentRunner> },
 }
 
-pub trait EffectStore: Send + Sync {
-    fn apply(&self, plugin_id: &str, contribution: Contribution) -> Result<RegistrationHandle>;
-    fn subscribe(
-        &self,
-        plugin_id: &str,
-        event: &'static str,
-        handler: HookHandler,
-    ) -> Result<RegistrationHandle>;
-}
-
 pub trait Ctx: Send + Sync {
     fn effect(&mut self, contribution: Contribution) -> Result<RegistrationHandle>;
     fn on(&mut self, event: &'static str, handler: HookHandler)

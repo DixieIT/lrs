@@ -67,8 +67,8 @@ impl Runtime {
 
     /// Dispose every instance, then re-apply all of them with `config`, in
     /// dependency order. Every instance takes `config`; forks lose their own.
-    pub fn reload(&mut self, config: &Config) {
-        self.lifecycle.reset(config);
+    pub fn reload(&mut self) {
+        self.lifecycle.reset();
     }
 
     pub fn instances(&self) -> Vec<InstanceStatus> {

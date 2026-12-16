@@ -110,14 +110,11 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Dispose every instance (dependents first), then re-apply all of them
-    /// with `config` in dependency order.
-    pub fn reset(&mut self, config: &Config) {
+    /// Dispose every instance (dependents first) and re-apply each with its
+    /// own config, so forks keep theirs.
+    pub fn reset(&mut self) {
         for i in self.order().into_iter().rev() {
             self.clear(i);
-        }
-        for inst in &mut self.instances {
-            inst.config = config.clone();
         }
         self.reconcile();
     }
@@ -480,6 +477,20 @@ mod tests {
     }
 
     #[test]
+    fn reload_keeps_each_fork_config() {
+        let log: Log = Log::default();
+        let mut w = probe("w", &[], &[], &log);
+        w.widget = true;
+        let mut rt = runtime(vec![(w, Config(json!({"session": "s1"})))]);
+        rt.fork("w", Config(json!({"session": "s2"}))).unwrap();
+
+        rt.reload();
+        let mut sessions: Vec<String> = rt.registry.widgets().iter().map(|w| w.session_id.to_string()).collect();
+        sessions.sort();
+        assert_eq!(sessions, ["s1", "s2"]);
+    }
+
+    #[test]
     fn undeclared_effect_fails_the_instance() {
         let log: Log = Log::default();
         let mut u = probe("u", &[], &[], &log);
@@ -500,7 +511,7 @@ mod tests {
         let mut rt = runtime(vec![(p, Config::default()), (provider(&log), Config(json!({"ok": true})))]);
         assert_eq!(*log.lock().unwrap(), vec!["q", "p"], "provider first, even though p was added first");
 
-        rt.reload(&Config(json!({"ok": true})));
+        rt.reload();
         assert_eq!(*log.lock().unwrap(), vec!["q", "p", "q", "p"]);
         assert!(rt.instances().iter().all(|s| s.state == InstanceState::Active));
     }
