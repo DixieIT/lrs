@@ -23,7 +23,8 @@ use sdk::{BoxFuture, Error, HttpClient, HttpMethod, HttpRequest, HttpResponse, R
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use locks::lock;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -277,10 +278,6 @@ impl Pool {
         }
         list.push((Instant::now(), live));
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn build_request(target: &Target, request: &HttpRequest, route: Option<&ProxyAddr>) -> Result<Request<Full<Bytes>>> {

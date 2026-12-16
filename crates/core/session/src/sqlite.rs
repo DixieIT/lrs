@@ -16,7 +16,8 @@ use protocol::{Role, SessionId, SessionMessage, SessionRow, ToolCall};
 use rusqlite::{params, Connection, OptionalExtension};
 use sdk::{BoxFuture, Error, Result, SessionStore};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use locks::lock;
+use std::sync::{Arc, Mutex};
 
 /// Bumped when the schema changes; `open` migrates from any older value.
 const SCHEMA_VERSION: i64 = 1;
@@ -27,12 +28,6 @@ pub struct SqliteSessionStore {
 
 fn unavailable(e: rusqlite::Error) -> Error {
     Error::Unavailable(format!("session store: {e}"))
-}
-
-/// A panic in an earlier call must not make every later call fail: the
-/// connection is still usable, so the poisoned guard is taken as it is.
-fn lock(db: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
-    db.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn role_name(role: Role) -> &'static str {

@@ -40,7 +40,7 @@ pub struct ResolverManifest {
     pub registrations: Vec<RegistrationDecl>,
     /// Config schema (JSON Schema). Validated before `apply`; failure = Failed.
     pub config_schema: Option<Value>,
-    /// Service keys (`sdk::service_keys`) this plugin reads with `ctx.get`.
+    /// Names of the service keys (`sdk::service_keys`) this plugin reads with `ctx.get(&KEY)`.
     /// The runtime applies the plugin only once all of them are available.
     pub inject: Vec<String>,
 }
@@ -94,7 +94,8 @@ pub type HookHandler = Box<dyn Fn(&dyn Any) + Send + Sync>;
 
 /// Contributions are effects, never direct struct mutation.
 pub enum Contribution {
-    Service { name: String, service: Arc<dyn Any + Send + Sync> },
+    /// Built with `Service::new(&KEY, value)`, so its type matches its key.
+    Service(crate::Service),
     Tool { tool: Box<dyn crate::Tool> },
     Command { handler: Box<dyn crate::SlashCommandHandler> },
     Widget { widget: protocol::WidgetRow },
@@ -110,7 +111,17 @@ pub trait Ctx: Send + Sync {
     fn effect(&mut self, contribution: Contribution) -> Result<RegistrationHandle>;
     fn on(&mut self, event: &'static str, handler: HookHandler)
         -> Result<RegistrationHandle>;
-    fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
+    /// The service registered under `name`, type-erased. Use the typed
+    /// `get(&KEY)` on `dyn Ctx` instead.
+    fn lookup(&self, name: &str) -> Option<crate::Service>;
+}
+
+impl dyn Ctx + '_ {
+    /// The service under `key`, with the type the key fixes. Always `Some`
+    /// for a key listed in the plugin's `inject` while `apply` runs.
+    pub fn get<T: ?Sized + 'static>(&self, key: &crate::ServiceKey<T>) -> Option<Arc<T>> {
+        self.lookup(key.name())?.get(key)
+    }
 }
 
 /// Manifest in code, apply in code. The runtime owns every instance's
@@ -118,7 +129,7 @@ pub trait Ctx: Send + Sync {
 pub trait FunctionPlugin: Send + Sync {
     /// Called on registration and again on every activation. Must be pure.
     fn manifest(&self) -> ResolverManifest;
-    /// Contribute through `ctx`. When this runs, `ctx.get(k)` is `Some` for
+    /// Contribute through `ctx`. When this runs, `ctx.get(&key)` is `Some` for
     /// every `k` in `manifest().inject`.
     fn apply(&self, config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer>;
 }

@@ -28,7 +28,7 @@ impl FunctionPlugin for SystemPromptPlugin {
             id: "system-prompt".into(),
             name: "system-prompt".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            registrations: vec![RegistrationDecl::Service { name: sdk::SYSTEM_PROMPT.into() }],
+            registrations: vec![RegistrationDecl::Service { name: sdk::SYSTEM_PROMPT.name().into() }],
             config_schema: None,
             inject: vec![],
         }
@@ -36,10 +36,7 @@ impl FunctionPlugin for SystemPromptPlugin {
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         // Registered as `Arc<dyn SystemPrompt>`, the shape the runtime resolves.
         let prompt: Arc<dyn SystemPromptPort> = Arc::new(SystemPrompt);
-        let h = ctx.effect(Contribution::Service {
-            name: sdk::SYSTEM_PROMPT.into(),
-            service: Arc::new(prompt),
-        })?;
+        let h = ctx.effect(Contribution::Service(sdk::Service::new(&sdk::SYSTEM_PROMPT, prompt)))?;
         let mut d = Disposer::default();
         d.push(h);
         Ok(d)

@@ -217,10 +217,7 @@ pub struct RegistrySet {
 
 pub use capability::Capability;
 pub use command::{CommandContext, SlashCommandHandler};
-pub use ports::{
-    DefaultModel, PermissionCheck, Scope, SystemPrompt, ToolExecutor, ToolPresentation,
-    Tools,
-};
+pub use ports::{PermissionCheck, Scope, SystemPrompt, ToolExecutor, ToolPresentation};
 pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
@@ -230,30 +227,32 @@ pub use plugin::{
     RegistrationHandle, ResolverManifest,
 };
 pub use runner::{AgentRunner, TurnContext, TurnControl};
+pub use service::{Service, ServiceKey};
 pub use session::SessionStore;
 pub use sinks::{ConfigStore, EventSink, FsPort, SecretVault, WidgetSink};
 pub use skill::{SkillDescriptor, SkillProvider};
 pub use tool::{Tool, ToolContext, ToolOutput};
 pub mod service_keys {
-    pub const TOOL_PRESENTATION: &str = "agent-tool-presentation";
-    pub const DEFAULT_MODEL: &str = "agent-default-model";
-    pub const SYSTEM_PROMPT: &str = "system-prompt";
-    pub const SCOPE: &str = "scope";
-    pub const SESSION: &str = "session";
-    pub const NATIVE_EXECUTOR: &str = "native";
-    pub const PTC_EXECUTOR: &str = "ptc";
-    pub const TOOLS: &str = "tools";
-    pub const TOOL_PERMISSION: &str = "tool-permission";
-    pub const REACT_RUNNER: &str = "react";
-    pub const SECRET_VAULT: &str = "secrets";
-    pub const CONFIG_STORE: &str = "config";
-    pub const HTTP_CLIENT: &str = "http";
+    pub static TOOL_PRESENTATION: ServiceKey<dyn ToolPresentation> = ServiceKey::new(
+        "agent-tool-presentation",
+    );
+    pub static SYSTEM_PROMPT: ServiceKey<dyn SystemPrompt> = ServiceKey::new(
+        "system-prompt",
+    );
+    pub static NATIVE_EXECUTOR: ServiceKey<dyn ToolExecutor> = ServiceKey::new("native");
+    pub static PTC_EXECUTOR: ServiceKey<dyn ToolExecutor> = ServiceKey::new("ptc");
+    pub static TOOL_PERMISSION: ServiceKey<PermissionCheck> = ServiceKey::new(
+        "tool-permission",
+    );
+    pub static SECRET_VAULT: ServiceKey<dyn SecretVault> = ServiceKey::new("secrets");
+    pub static CONFIG_STORE: ServiceKey<dyn ConfigStore> = ServiceKey::new("config");
+    pub static HTTP_CLIENT: ServiceKey<dyn HttpClient> = ServiceKey::new("http");
 }
 pub use service_keys::{
-    DEFAULT_MODEL, NATIVE_EXECUTOR, PTC_EXECUTOR, REACT_RUNNER, SCOPE, SESSION,
-    CONFIG_STORE, HTTP_CLIENT, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION,
-    TOOL_PRESENTATION,
+    CONFIG_STORE, HTTP_CLIENT, NATIVE_EXECUTOR, PTC_EXECUTOR, SECRET_VAULT,
+    SYSTEM_PROMPT, TOOL_PERMISSION, TOOL_PRESENTATION,
 };
+pub const REACT_RUNNER: &str = "react";
 pub type Result<T> = std::result::Result<T, Error>;
 pub type BoxFuture<'a, T> = std::pin::Pin<
     Box<dyn std::future::Future<Output = T> + Send + 'a>,
@@ -341,15 +340,8 @@ pub struct Scope {
     pub cwd: String,
     pub session_id: String,
 }
-pub trait DefaultModel: Send + Sync {
-    fn resolve(&self, scope: &Scope, override_model: Option<&str>) -> Result<String>;
-    fn context_limit(&self, model: &str) -> Result<u64>;
-}
 pub trait SystemPrompt: Send + Sync {
     fn compose(&self, scope: &Scope, capabilities: &[String]) -> String;
-}
-pub trait Tools: Send + Sync {
-    fn active(&self, scope: &Scope) -> Vec<&dyn Tool>;
 }
 
 // --- error.rs
@@ -489,7 +481,7 @@ impl Disposer {
 }
 pub type HookHandler = Box<dyn Fn(&dyn Any) + Send + Sync>;
 pub enum Contribution {
-    Service { name: String, service: Arc<dyn Any + Send + Sync> },
+    Service(crate::Service),
     Tool { tool: Box<dyn crate::Tool> },
     Command { handler: Box<dyn crate::SlashCommandHandler> },
     Widget { widget: protocol::WidgetRow },
@@ -507,7 +499,13 @@ pub trait Ctx: Send + Sync {
         event: &'static str,
         handler: HookHandler,
     ) -> Result<RegistrationHandle>;
-    fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
+    fn lookup(&self, name: &str) -> Option<crate::Service>;
+}
+impl dyn Ctx + '_ {
+    pub fn get<T: ?Sized + 'static>(
+        &self,
+        key: &crate::ServiceKey<T>,
+    ) -> Option<Arc<T>> {}
 }
 pub trait FunctionPlugin: Send + Sync {
     fn manifest(&self) -> ResolverManifest;
@@ -542,6 +540,28 @@ pub trait AgentRunner: Send + Sync {
         sink: &'a dyn EventSink,
     ) -> BoxFuture<'a, Result<()>>;
 }
+
+// --- service.rs
+
+pub struct ServiceKey<T: ?Sized> {}
+impl<T: ?Sized> ServiceKey<T> {
+    pub const fn new(name: &'static str) -> Self {}
+    pub fn named(name: impl Into<String>) -> Self {}
+    pub fn name(&self) -> &str {}
+}
+impl<T: ?Sized> Clone for ServiceKey<T> {}
+impl<T: ?Sized> std::fmt::Debug for ServiceKey<T> {}
+#[derive(Clone)]
+pub struct Service {}
+impl Service {
+    pub fn new<T: ?Sized + Send + Sync + 'static>(
+        key: &ServiceKey<T>,
+        value: Arc<T>,
+    ) -> Self {}
+    pub fn name(&self) -> &str {}
+    pub fn get<T: ?Sized + 'static>(&self, key: &ServiceKey<T>) -> Option<Arc<T>> {}
+}
+impl std::fmt::Debug for Service {}
 
 // --- session.rs
 
@@ -666,13 +686,6 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn builder() -> RuntimeBuilder {}
-    pub fn from_parts(
-        registry: Arc<Registry>,
-        sessions: Arc<dyn SessionStore>,
-        jobs: Arc<JobManager>,
-        commands: Arc<CommandBus>,
-        widgets: Arc<WidgetBus>,
-    ) -> Self {}
     pub fn plugin_manifests(&self) -> Vec<ResolverManifest> {}
     pub fn fork(&mut self, plugin_id: &str, config: Config) -> Result<InstanceId> {}
     pub fn dispose(&mut self, id: &InstanceId) -> Result<()> {}
@@ -691,18 +704,12 @@ impl RuntimeBuilder {
         config: Config,
     ) -> Self {}
     pub fn with_sessions(mut self, sessions: Arc<dyn SessionStore>) -> Self {}
-    pub fn with_secret_vault(mut self, vault: Arc<dyn SecretVault>) -> Self {}
-    pub fn with_config_store(mut self, config: Arc<dyn ConfigStore>) -> Self {}
+    pub fn with_service(mut self, service: Service) -> Self {}
     pub fn with_fs(mut self, fs: Arc<dyn FsPort>) -> Self {}
     pub fn with_executor(mut self, key: impl Into<String>) -> Self {}
-    pub fn with_dependency(
-        mut self,
-        name: impl Into<String>,
-        value: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Self {}
-    pub fn build(mut self) -> Result<Runtime> {}
+    pub fn build(self) -> Result<Runtime> {}
+    pub fn build_unchecked(mut self) -> Result<Runtime> {}
 }
-pub use sdk::Error as RuntimeError;
 
 // --- command_bus.rs
 
@@ -813,17 +820,16 @@ impl Lifecycle {
 
 // --- registry.rs
 
+impl<T> Default for Keyed<T> {}
 #[derive(Default)]
 pub struct Registry {}
 impl Registry {
     pub fn declare(&self, manifest: ResolverManifest) {}
-    pub fn provide(&self, name: impl Into<String>, value: Arc<dyn Any + Send + Sync>) {}
-    pub fn dependency(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {}
-    pub fn lookup(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {}
-    pub fn generation(&self, name: &str) -> u64 {}
-    pub fn set_vault(&self, vault: Arc<dyn sdk::SecretVault>) {}
-    pub fn set_config(&self, config: Arc<dyn sdk::ConfigStore>) {}
     pub fn manifests(&self) -> Vec<ResolverManifest> {}
+    pub fn provide(&self, service: Service) {}
+    pub fn lookup(&self, name: &str) -> Option<Service> {}
+    pub fn get<T: ?Sized + 'static>(&self, key: &ServiceKey<T>) -> Option<Arc<T>> {}
+    pub fn generation(&self, name: &str) -> u64 {}
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {}
     pub fn command_specs(&self) -> Vec<CommandSpec> {}
     pub fn find_command(&self, name: &str) -> Option<Arc<dyn SlashCommandHandler>> {}
@@ -831,10 +837,6 @@ impl Registry {
     pub fn mcp_providers(&self) -> Vec<Arc<dyn McpProvider>> {}
     pub fn skill_providers(&self) -> Vec<Arc<dyn SkillProvider>> {}
     pub fn widgets(&self) -> Vec<WidgetRow> {}
-    pub fn executor(&self, key: &str) -> Option<Arc<dyn ToolExecutor>> {}
-    pub fn presentation(&self) -> Option<Arc<dyn ToolPresentation>> {}
-    pub fn system_prompt(&self) -> Option<Arc<dyn SystemPrompt>> {}
-    pub fn permission(&self) -> Option<Arc<PermissionCheck>> {}
     pub fn active_runner(&self) -> Option<Arc<dyn AgentRunner>> {}
     pub fn active_gateway(&self) -> Option<Arc<dyn ModelGateway>> {}
     pub fn select_runner(&self, id: &str) -> Result<()> {}

@@ -65,18 +65,7 @@ pub struct Scope {
     pub session_id: String,
 }
 
-/// `agent/default-model` — resolves the model for a turn.
-pub trait DefaultModel: Send + Sync {
-    fn resolve(&self, scope: &Scope, override_model: Option<&str>) -> Result<String>;
-    fn context_limit(&self, model: &str) -> Result<u64>;
-}
-
 /// `system-prompt` — task-relevant instructions only, never UI vocabulary.
 pub trait SystemPrompt: Send + Sync {
     fn compose(&self, scope: &Scope, capabilities: &[String]) -> String;
-}
-
-/// `tools` — the active tool set for a turn.
-pub trait Tools: Send + Sync {
-    fn active(&self, scope: &Scope) -> Vec<&dyn Tool>;
 }

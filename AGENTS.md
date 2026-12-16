@@ -38,10 +38,14 @@ crates/
    available, Active once applied, Failed on bad config or apply error. Losing
    or replacing an injected service disposes and re-applies its dependents.
    `Runtime::fork` / `dispose` make more instances of one plugin, each with its
-   own config and `Disposer`.
+   own config and `Disposer`. `RuntimeBuilder::build` refuses a runtime with an
+   instance that is not Active and names it; `build_unchecked` is for hosts
+   that complete the graph later.
 5. Registrations are RAII effects: `ctx.effect()` returns a `RegistrationHandle`
    whose drop undoes the contribution. Keep the handle in a `Disposer`.
-6. Service names come from `sdk::service_keys` constants, never inline strings.
+6. Services are typed: a `ServiceKey<T>` in `sdk::service_keys` fixes the type
+   stored under its name. Provide with `Service::new(&KEY, value)`, read with
+   `ctx.get(&KEY)` / `Registry::get(&KEY)`; no inline names, no downcasts.
 7. Model-facing text (tool schemas, prompts, renderings, diagnostics) contains
    only task-relevant concepts. No UI, transport or implementation vocabulary.
    Stable text is pinned by tests.

@@ -9,14 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "agent-default-model"
-version = "0.1.0"
-dependencies = [
- "protocol",
- "sdk",
-]
-
-[[package]]
 name = "agent-tool-presentation"
 version = "0.1.0"
 dependencies = [
@@ -726,6 +718,7 @@ dependencies = [
  "futures-core",
  "futures-lite",
  "futures-timer",
+ "locks",
  "protocol",
  "sdk",
  "serde",
@@ -893,6 +886,7 @@ dependencies = [
  "futures-timer",
  "http-body-util",
  "hyper",
+ "locks",
  "rustls",
  "sdk",
  "webpki-roots",
@@ -1085,6 +1079,10 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
+
+[[package]]
+name = "locks"
+version = "0.1.0"
 
 [[package]]
 name = "log"
@@ -1850,6 +1848,7 @@ name = "runner-react"
 version = "0.1.0"
 dependencies = [
  "futures-lite",
+ "locks",
  "protocol",
  "sdk",
  "serde_json",
@@ -1864,6 +1863,7 @@ dependencies = [
  "async-channel",
  "futures-core",
  "futures-lite",
+ "locks",
  "protocol",
  "sdk",
  "serde_json",
@@ -1955,14 +1955,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "scope"
-version = "0.1.0"
-dependencies = [
- "protocol",
- "sdk",
-]
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2043,6 +2035,7 @@ version = "0.1.0"
 dependencies = [
  "blocking",
  "futures-lite",
+ "locks",
  "protocol",
  "rusqlite",
  "sdk",

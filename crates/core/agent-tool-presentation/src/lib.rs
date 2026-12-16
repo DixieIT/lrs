@@ -105,21 +105,17 @@ impl AgentToolPresentationPlugin {
 impl FunctionPlugin for AgentToolPresentationPlugin {
     fn manifest(&self) -> ResolverManifest {
         ResolverManifest {
-            id: TOOL_PRESENTATION.into(),
-            name: TOOL_PRESENTATION.into(),
+            id: TOOL_PRESENTATION.name().into(),
+            name: TOOL_PRESENTATION.name().into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            registrations: vec![RegistrationDecl::Service { name: TOOL_PRESENTATION.into() }],
+            registrations: vec![RegistrationDecl::Service { name: TOOL_PRESENTATION.name().into() }],
             config_schema: None,
             inject: vec![],
         }
     }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let presentation: std::sync::Arc<dyn ToolPresentation> = std::sync::Arc::new(self.presentation);
-        let h = ctx.effect(Contribution::Service {
-            name: TOOL_PRESENTATION.into(),
-            // Registered as `Arc<dyn ToolPresentation>`, the shape the runtime resolves.
-            service: std::sync::Arc::new(presentation),
-        })?;
+        let h = ctx.effect(Contribution::Service(sdk::Service::new(&TOOL_PRESENTATION, presentation)))?;
         let mut d = Disposer::default();
         d.push(h);
         Ok(d)

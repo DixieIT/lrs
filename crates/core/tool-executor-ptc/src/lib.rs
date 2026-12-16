@@ -193,7 +193,7 @@ impl ToolExecutorPtc {
 }
 
 impl ToolExecutor for ToolExecutorPtc {
-    fn name(&self) -> &str { sdk::PTC_EXECUTOR }
+    fn name(&self) -> &str { sdk::PTC_EXECUTOR.name() }
 
     fn execute<'a>(
         &'a self,
@@ -509,7 +509,7 @@ impl FunctionPlugin for PtcExecutorPlugin {
             id: "tool-executor-ptc".into(),
             name: "tool-executor-ptc".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            registrations: vec![RegistrationDecl::Service { name: sdk::PTC_EXECUTOR.into() }],
+            registrations: vec![RegistrationDecl::Service { name: sdk::PTC_EXECUTOR.name().into() }],
             config_schema: None,
             inject: vec![],
         }
@@ -517,10 +517,7 @@ impl FunctionPlugin for PtcExecutorPlugin {
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         // Registered as `Arc<dyn ToolExecutor>`, the shape the runtime resolves.
         let executor: Arc<dyn ToolExecutor> = Arc::new(ToolExecutorPtc::new(self.limits));
-        let h = ctx.effect(Contribution::Service {
-            name: sdk::PTC_EXECUTOR.into(),
-            service: Arc::new(executor),
-        })?;
+        let h = ctx.effect(Contribution::Service(sdk::Service::new(&sdk::PTC_EXECUTOR, executor)))?;
         let mut d = Disposer::default();
         d.push(h);
         Ok(d)

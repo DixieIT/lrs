@@ -12,7 +12,7 @@ pub struct ToolExecutorNative;
 
 impl ToolExecutor for ToolExecutorNative {
     fn name(&self) -> &str {
-        "native"
+        sdk::NATIVE_EXECUTOR.name()
     }
 
     fn execute<'a>(
@@ -90,10 +90,7 @@ impl FunctionPlugin for NativeExecutorPlugin {
         // Registered as `Arc<dyn ToolExecutor>` so the runtime can recover the
         // port from the type-erased service without knowing this concrete type.
         let executor: std::sync::Arc<dyn ToolExecutor> = std::sync::Arc::new(self.executor);
-        let handle = ctx.effect(Contribution::Service {
-            name: sdk::NATIVE_EXECUTOR.to_string(),
-            service: std::sync::Arc::new(executor),
-        })?;
+        let handle = ctx.effect(Contribution::Service(sdk::Service::new(&sdk::NATIVE_EXECUTOR, executor)))?;
         let mut disposer = Disposer::default();
         disposer.push(handle);
         Ok(disposer)

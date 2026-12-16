@@ -102,7 +102,7 @@ impl Lifecycle {
         Ok(self.add(plugin, config))
     }
 
-    /// Drop an instance: its registrations are undone, then dependents re-evaluate.
+    /// Drop an instance and undo its registrations. The caller reconciles.
     pub fn remove(&mut self, id: InstanceId) -> Result<()> {
         let pos = self.instances.iter().position(|i| i.id == id)
             .ok_or_else(|| Error::InvalidInput(format!("unknown instance {}", id.0)))?;
@@ -282,7 +282,7 @@ mod tests {
     use crate::{Runtime, RuntimeBuilder};
     use sdk::{
         BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, RegistrationDecl,
-        ResolverManifest, Result, SessionStore,
+        ResolverManifest, Result, Service, ServiceKey, SessionStore,
     };
     use protocol::{Role, SessionMessage, SessionRow, WidgetRow};
     use serde_json::{json, Value};
@@ -337,14 +337,12 @@ mod tests {
         fn apply(&self, config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
             self.log.lock().unwrap().push(self.id.clone());
             for key in &self.inject {
-                ctx.get(key).ok_or_else(|| Error::Unavailable(format!("{key} not injected")))?;
+                ctx.lookup(key).ok_or_else(|| Error::Unavailable(format!("{key} not injected")))?;
             }
             let mut d = Disposer::default();
             for name in &self.services {
-                d.push(ctx.effect(Contribution::Service {
-                    name: name.clone(),
-                    service: Arc::new(name.clone()),
-                })?);
+                let key: ServiceKey<String> = ServiceKey::named(name.clone());
+                d.push(ctx.effect(Contribution::Service(Service::new(&key, Arc::new(name.clone()))))?);
             }
             if self.widget {
                 let session_id = config.get("session").and_then(Value::as_str).unwrap_or("").to_string();
@@ -353,7 +351,8 @@ mod tests {
                 })?);
             }
             if self.undeclared {
-                d.push(ctx.effect(Contribution::Service { name: "stray".into(), service: Arc::new(()) })?);
+                let stray: ServiceKey<()> = ServiceKey::new("stray");
+                d.push(ctx.effect(Contribution::Service(Service::new(&stray, Arc::new(()))))?);
             }
             Ok(d)
         }
@@ -383,7 +382,19 @@ mod tests {
         for (p, c) in plugins {
             b = b.with_plugin_config(Arc::new(p), c);
         }
-        b.build().unwrap()
+        b.build_unchecked().unwrap()
+    }
+
+    #[test]
+    fn build_refuses_a_runtime_with_an_inactive_plugin_and_names_it() {
+        let log: Log = Log::default();
+        let err = RuntimeBuilder::new()
+            .with_sessions(Arc::new(NoSessions))
+            .with_plugin(Arc::new(probe("needs-svc", &["svc"], &[], &log)))
+            .build()
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(err.as_deref(), Some("unavailable: plugins not active: needs-svc: waiting for svc"));
     }
 
     fn state(rt: &Runtime, id: crate::InstanceId) -> InstanceState {

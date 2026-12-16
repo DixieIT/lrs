@@ -4,7 +4,6 @@ mod command_bus;
 mod context;
 mod job_manager;
 mod lifecycle;
-mod locks;
 mod registry;
 mod widget_bus;
 
@@ -16,7 +15,7 @@ pub use registry::{LoaderCtx, Registry};
 pub use widget_bus::WidgetBus;
 
 use lifecycle::Lifecycle;
-use sdk::{Config, ConfigStore, FsPort, FunctionPlugin, ResolverManifest, Result, SecretVault, SessionStore};
+use sdk::{Config, FsPort, FunctionPlugin, ResolverManifest, Result, Service, SessionStore};
 use std::sync::Arc;
 
 pub struct Runtime {
@@ -31,20 +30,6 @@ pub struct Runtime {
 impl Runtime {
     pub fn builder() -> RuntimeBuilder {
         RuntimeBuilder::default()
-    }
-
-    /// Assemble a runtime from already-registered parts. Used by composition
-    /// roots that need to inject a custom registry (tests, embedded hosts).
-    #[doc(hidden)]
-    pub fn from_parts(
-        registry: Arc<Registry>,
-        sessions: Arc<dyn SessionStore>,
-        jobs: Arc<JobManager>,
-        commands: Arc<CommandBus>,
-        widgets: Arc<WidgetBus>,
-    ) -> Self {
-        let lifecycle = Lifecycle::new(registry.clone());
-        Self { registry, sessions, jobs, commands, widgets, lifecycle }
     }
 
     pub fn plugin_manifests(&self) -> Vec<ResolverManifest> {
@@ -65,8 +50,8 @@ impl Runtime {
         Ok(())
     }
 
-    /// Dispose every instance, then re-apply all of them with `config`, in
-    /// dependency order. Every instance takes `config`; forks lose their own.
+    /// Dispose every instance (dependents first), then re-apply each with its
+    /// own config, in dependency order.
     pub fn reload(&mut self) {
         self.lifecycle.reset();
     }
@@ -85,9 +70,7 @@ impl Runtime {
 pub struct RuntimeBuilder {
     plugins: Vec<(Arc<dyn FunctionPlugin>, Config)>,
     sessions: Option<Arc<dyn SessionStore>>,
-    dependencies: Vec<(String, Arc<dyn std::any::Any + Send + Sync>)>,
-    vault: Option<Arc<dyn SecretVault>>,
-    config: Option<Arc<dyn ConfigStore>>,
+    services: Vec<Service>,
     fs: Option<Arc<dyn FsPort>>,
     executor: Option<String>,
 }
@@ -115,15 +98,11 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Inject a host dependency (e.g. `SecretVault`, `ConfigStore`) into every
-    /// package through `ctx.get(name)`.
-    pub fn with_secret_vault(mut self, vault: Arc<dyn SecretVault>) -> Self {
-        self.vault = Some(vault);
-        self
-    }
-
-    pub fn with_config_store(mut self, config: Arc<dyn ConfigStore>) -> Self {
-        self.config = Some(config);
+    /// A host service, visible to every plugin under its key (e.g.
+    /// `Service::new(&sdk::SECRET_VAULT, vault)`). Plugins that list the key in
+    /// `inject` wait for it.
+    pub fn with_service(mut self, service: Service) -> Self {
+        self.services.push(service);
         self
     }
 
@@ -141,24 +120,33 @@ impl RuntimeBuilder {
         self
     }
 
-    pub fn with_dependency(
-        mut self,
-        name: impl Into<String>,
-        value: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Self {
-        self.dependencies.push((name.into(), value));
-        self
+    /// Reconcile every plugin instance (providers first) and require all of
+    /// them Active: a plugin whose config, apply or injections fail is a
+    /// startup error that names it, never a silent gap found at the first turn.
+    pub fn build(self) -> Result<Runtime> {
+        let runtime = self.build_unchecked()?;
+        let broken: Vec<String> = runtime.instances().into_iter()
+            .filter_map(|s| match s.state {
+                InstanceState::Active => None,
+                InstanceState::Pending { missing } => Some(format!("{}: waiting for {}", s.plugin_id, missing.join(", "))),
+                InstanceState::Failed { error } => Some(format!("{}: {error}", s.plugin_id)),
+            })
+            .collect();
+        if broken.is_empty() {
+            Ok(runtime)
+        } else {
+            Err(sdk::Error::Unavailable(format!("plugins not active: {}", broken.join("; "))))
+        }
     }
 
-    /// Plugin instances are reconciled once here: providers activate first,
-    /// and plugins whose config or injections fail are reported, not fatal.
-    pub fn build(mut self) -> Result<Runtime> {
+    /// Like `build`, but returns the runtime whatever state its instances are
+    /// in, for hosts that complete the graph later (`Runtime::fork`) and read
+    /// `Runtime::instances` themselves.
+    pub fn build_unchecked(mut self) -> Result<Runtime> {
         let registry = Arc::new(Registry::default());
-        for (name, value) in self.dependencies {
-            registry.provide(name, value);
+        for service in std::mem::take(&mut self.services) {
+            registry.provide(service);
         }
-        if let Some(v) = self.vault { registry.set_vault(v); }
-        if let Some(c) = self.config { registry.set_config(c); }
         let widgets = Arc::new(WidgetBus::default());
         let sessions = self.sessions.ok_or_else(|| sdk::Error::Unavailable(
             "no SessionStore supplied to RuntimeBuilder".into()
@@ -185,4 +173,3 @@ impl RuntimeBuilder {
     }
 }
 
-pub use sdk::Error as RuntimeError;

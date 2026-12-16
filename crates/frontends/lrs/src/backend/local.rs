@@ -9,7 +9,7 @@ use protocol::{
 };
 use anyhow::{anyhow, Context, Result};
 use runtime::{Runtime, RuntimeBuilder};
-use sdk::{ConfigStore, SecretVault, SessionStore};
+use sdk::{ConfigStore, SecretVault, Service, SessionStore};
 use super::local_fs::LocalFs;
 use futures_lite::future::block_on;
 use futures_lite::StreamExt;
@@ -80,10 +80,11 @@ impl LocalBackend {
         let store = Arc::new(FileStore::load(home.join("lrs-store.toml")));
         let executor = match executor {
             Some(key) => key.to_string(),
-            None => store.read_value(EXECUTOR_KEY)?.unwrap_or_else(|| sdk::PTC_EXECUTOR.into()),
+            None => store.read_value(EXECUTOR_KEY)?.unwrap_or_else(|| sdk::PTC_EXECUTOR.name().into()),
         };
-        if executor != sdk::NATIVE_EXECUTOR && executor != sdk::PTC_EXECUTOR {
-            anyhow::bail!("unknown executor {executor:?}: use {} or {}", sdk::NATIVE_EXECUTOR, sdk::PTC_EXECUTOR);
+        let (native, ptc) = (sdk::NATIVE_EXECUTOR.name(), sdk::PTC_EXECUTOR.name());
+        if executor != native && executor != ptc {
+            anyhow::bail!("unknown executor {executor:?}: use {native} or {ptc}");
         }
         let fs = LocalFs::new(project)
             .with_context(|| format!("opening project directory {}", project.display()))?;
@@ -100,9 +101,9 @@ impl LocalBackend {
         let runtime = RuntimeBuilder::new()
             .with_sessions(sessions.clone())
             .with_plugin(Arc::new(session::SessionRecallPlugin::new(durable)))
-            .with_secret_vault(vault)
-            .with_config_store(config)
-            .with_dependency(sdk::HTTP_CLIENT, Arc::new(http))
+            .with_service(Service::new(&sdk::SECRET_VAULT, vault))
+            .with_service(Service::new(&sdk::CONFIG_STORE, config))
+            .with_service(Service::new(&sdk::HTTP_CLIENT, http))
             .with_fs(Arc::new(fs))
             .with_plugin(Arc::new(gateway::GatewayPlugin))
             .with_plugin(Arc::new(runner_react::ReactLoopPlugin::new(
@@ -289,7 +290,7 @@ impl Backend for LocalBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdk::{BoxFuture, Chunk, ChunkStream, Contribution, Ctx, FunctionPlugin, ModelGateway, ModelInfo, ProviderInfo};
+    use sdk::{BoxFuture, Chunk, ChunkStream, Contribution, FunctionPlugin, ModelGateway, ModelInfo, ProviderInfo};
 
     /// A model response that is exactly these chunks.
     fn chunks(items: Vec<sdk::Result<Chunk>>) -> ChunkStream {
@@ -314,12 +315,54 @@ mod tests {
         }
     }
     /// Apply a package the way `RuntimeBuilder` does: declare, then apply.
-    fn apply(registry: &Arc<runtime::Registry>, plugin: &dyn FunctionPlugin) {
-        let manifest = plugin.manifest();
-        let id = manifest.id.clone();
-        registry.declare(manifest);
-        let mut ctx = runtime::LoaderCtx::new(id, registry.clone());
-        std::mem::forget(plugin.apply(&sdk::Config::default(), &mut ctx).unwrap());
+    /// Registers a scripted gateway and the real ReAct runner, so a test
+    /// composes through `RuntimeBuilder` like the real backend does.
+    struct TestModel(Box<dyn Fn() -> Box<dyn sdk::ModelGateway> + Send + Sync>);
+
+    impl FunctionPlugin for TestModel {
+        fn manifest(&self) -> sdk::ResolverManifest {
+            sdk::ResolverManifest {
+                id: "test".into(), name: "test".into(), version: "0".into(),
+                registrations: vec![
+                    sdk::RegistrationDecl::Gateway { name: "gateway".into() },
+                    sdk::RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() },
+                ],
+                config_schema: None,
+                inject: vec![],
+            }
+        }
+        fn apply(&self, _: &sdk::Config, ctx: &mut dyn sdk::Ctx) -> sdk::Result<sdk::Disposer> {
+            let mut d = sdk::Disposer::default();
+            d.push(ctx.effect(Contribution::Gateway { gateway: (self.0)() })?);
+            d.push(ctx.effect(Contribution::Runner {
+                runner: Box::new(runner_react::ReactLoopAgent::new(sdk::REACT_RUNNER, 0)),
+            })?);
+            Ok(d)
+        }
+    }
+
+    /// A backend over in-memory sessions with the real executor, permission and
+    /// presentation packages, plus `extra`.
+    fn test_backend(
+        gateway: impl Fn() -> Box<dyn sdk::ModelGateway> + Send + Sync + 'static,
+        fs: Option<Arc<dyn sdk::FsPort>>,
+        extra: Vec<Arc<dyn FunctionPlugin>>,
+    ) -> LocalBackend {
+        let sessions: Arc<dyn SessionStore> = Arc::new(session::InMemorySessionStore::default());
+        let mut builder = RuntimeBuilder::new()
+            .with_sessions(sessions.clone())
+            .with_plugin(Arc::new(TestModel(Box::new(gateway))))
+            .with_plugin(Arc::new(tool_executor_native::NativeExecutorPlugin::default()))
+            .with_plugin(Arc::new(tool_permission::PermissionPlugin::default()))
+            .with_plugin(Arc::new(agent_tool_presentation::AgentToolPresentationPlugin::default()));
+        for plugin in extra {
+            builder = builder.with_plugin(plugin);
+        }
+        if let Some(fs) = fs {
+            builder = builder.with_fs(fs);
+        }
+        let runtime = builder.build().unwrap();
+        LocalBackend::from_runtime(runtime, sessions, Arc::new(FileStore::load(std::path::PathBuf::from("unused.toml"))))
     }
 
     /// The command output as the lines a popup would show.
@@ -342,38 +385,7 @@ mod tests {
 
     #[test]
     fn local_stream_delivers_answer_and_finishes() {
-        let registry = Arc::new(runtime::Registry::default());
-        registry.declare(sdk::ResolverManifest {
-            id: "test".into(), name: "test".into(), version: "0".into(),
-            registrations: vec![
-                sdk::RegistrationDecl::Gateway { name: "gateway".into() },
-                sdk::RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() },
-            ],
-            config_schema: None,
-            inject: vec![],
-        });
-        let mut ctx = runtime::LoaderCtx::new("test", registry.clone());
-        let mut d = sdk::Disposer::default();
-        d.push(ctx.effect(Contribution::Gateway { gateway: Box::new(TestGateway) }).unwrap());
-        d.push(ctx.effect(Contribution::Runner {
-            runner: Box::new(runner_react::ReactLoopAgent::new(sdk::REACT_RUNNER, 0)),
-        }).unwrap());
-        std::mem::forget(d);
-        // The real executor and permission packages.
-        apply(&registry, &tool_executor_native::NativeExecutorPlugin::default());
-        apply(&registry, &tool_permission::PermissionPlugin::default());
-        apply(&registry, &agent_tool_presentation::AgentToolPresentationPlugin::default());
-
-        let sessions: Arc<dyn SessionStore> = Arc::new(session::InMemorySessionStore::default());
-        let jobs = Arc::new(runtime::JobManager::new(registry.clone(), sessions.clone()));
-        let commands = Arc::new(runtime::CommandBus::new(registry.clone()));
-        let runtime = runtime::Runtime::from_parts(
-            registry.clone(), sessions.clone(), jobs, commands,
-            Arc::new(runtime::WidgetBus::default()),
-        );
-        let backend = LocalBackend::from_runtime(
-            runtime, sessions, Arc::new(FileStore::load(std::path::PathBuf::from("unused.toml"))),
-        );
+        let backend = test_backend(|| Box::new(TestGateway), None, vec![]);
         // First prompt: no session yet, the backend creates one.
         let mut req = RunRequest {
             text: "ciao".into(), cwd: ".".into(),
@@ -420,12 +432,12 @@ mod tests {
     fn the_executor_comes_from_the_flag_then_the_config_then_code_mode() {
         let (home, project) = dirs("executor");
         let default = LocalBackend::new(&home, &project, None).unwrap();
-        assert_eq!(default.runtime.jobs.executor().unwrap().0, sdk::PTC_EXECUTOR);
+        assert_eq!(default.runtime.jobs.executor().unwrap().0, sdk::PTC_EXECUTOR.name());
         let native = LocalBackend::new(&home, &project, Some("native")).unwrap();
-        assert_eq!(native.runtime.jobs.executor().unwrap().0, sdk::NATIVE_EXECUTOR);
+        assert_eq!(native.runtime.jobs.executor().unwrap().0, sdk::NATIVE_EXECUTOR.name());
         native.store.write_value(EXECUTOR_KEY, "native").unwrap();
         let configured = LocalBackend::new(&home, &project, None).unwrap();
-        assert_eq!(configured.runtime.jobs.executor().unwrap().0, sdk::NATIVE_EXECUTOR);
+        assert_eq!(configured.runtime.jobs.executor().unwrap().0, sdk::NATIVE_EXECUTOR.name());
         assert!(LocalBackend::new(&home, &project, Some("v8")).is_err());
     }
 
@@ -536,40 +548,11 @@ mod tests {
         std::fs::write(project.join("a.txt"), "alpha").unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        let registry = Arc::new(runtime::Registry::default());
-        registry.declare(sdk::ResolverManifest {
-            id: "test".into(), name: "test".into(), version: "0".into(),
-            registrations: vec![
-                sdk::RegistrationDecl::Gateway { name: "gateway".into() },
-                sdk::RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() },
-            ],
-            config_schema: None,
-            inject: vec![],
-        });
-        let mut ctx = runtime::LoaderCtx::new("test", registry.clone());
-        let mut d = sdk::Disposer::default();
-        d.push(ctx.effect(Contribution::Gateway { gateway: Box::new(Scripted(requests.clone())) }).unwrap());
-        d.push(ctx.effect(Contribution::Runner {
-            runner: Box::new(runner_react::ReactLoopAgent::new(sdk::REACT_RUNNER, 0)),
-        }).unwrap());
-        std::mem::forget(d);
-        apply(&registry, &tool_executor_native::NativeExecutorPlugin::default());
-        apply(&registry, &tool_permission::PermissionPlugin::default());
-        apply(&registry, &agent_tool_presentation::AgentToolPresentationPlugin::default());
-        apply(&registry, &tools::ToolsPlugin);
-
-        let sessions: Arc<dyn SessionStore> = Arc::new(session::InMemorySessionStore::default());
-        let jobs = Arc::new(runtime::JobManager::with_fs(
-            registry.clone(), sessions.clone(), Arc::new(LocalFs::new(&project).unwrap()),
-        ));
-        // As `RuntimeBuilder::build` does: `/context` is the runtime's own command.
-        let commands = Arc::new(runtime::CommandBus::new(registry.clone())
-            .with_builtin(Arc::new(runtime::ContextCommand::new(jobs.clone()))));
-        let runtime = runtime::Runtime::from_parts(
-            registry.clone(), sessions.clone(), jobs, commands, Arc::new(runtime::WidgetBus::default()),
-        );
-        let backend = LocalBackend::from_runtime(
-            runtime, sessions, Arc::new(FileStore::load(std::path::PathBuf::from("unused.toml"))),
+        let gateway_requests = requests.clone();
+        let backend = test_backend(
+            move || Box::new(Scripted(gateway_requests.clone())),
+            Some(Arc::new(LocalFs::new(&project).unwrap())),
+            vec![Arc::new(tools::ToolsPlugin)],
         );
         let turn = |session: Option<SessionId>, text: &str| -> SessionId {
             let req = RunRequest {

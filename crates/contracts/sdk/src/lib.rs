@@ -11,6 +11,7 @@ mod http;
 mod mcp;
 mod plugin;
 mod runner;
+mod service;
 mod session;
 mod sinks;
 mod skill;
@@ -18,9 +19,7 @@ mod tool;
 
 pub use capability::Capability;
 pub use command::{CommandContext, SlashCommandHandler};
-pub use ports::{
-    DefaultModel, PermissionCheck, Scope, SystemPrompt, ToolExecutor, ToolPresentation, Tools,
-};
+pub use ports::{PermissionCheck, Scope, SystemPrompt, ToolExecutor, ToolPresentation};
 pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
@@ -30,33 +29,37 @@ pub use plugin::{
     RegistrationHandle, ResolverManifest,
 };
 pub use runner::{AgentRunner, TurnContext, TurnControl};
+pub use service::{Service, ServiceKey};
 pub use session::SessionStore;
 pub use sinks::{ConfigStore, EventSink, FsPort, SecretVault, WidgetSink};
 pub use skill::{SkillDescriptor, SkillProvider};
 pub use tool::{Tool, ToolContext, ToolOutput};
 
-/// Canonical service keys. Runtime and packages must use these instead of
-/// inline strings when resolving a registered service.
+/// Canonical service keys. Each fixes the type stored under its name, so a
+/// provider and a consumer cannot disagree on it.
 pub mod service_keys {
-    pub const TOOL_PRESENTATION: &str = "agent-tool-presentation";
-    pub const DEFAULT_MODEL: &str = "agent-default-model";
-    pub const SYSTEM_PROMPT: &str = "system-prompt";
-    pub const SCOPE: &str = "scope";
-    pub const SESSION: &str = "session";
-    pub const NATIVE_EXECUTOR: &str = "native";
-    pub const PTC_EXECUTOR: &str = "ptc";
-    pub const TOOLS: &str = "tools";
-    pub const TOOL_PERMISSION: &str = "tool-permission";
-    pub const REACT_RUNNER: &str = "react";
-    pub const SECRET_VAULT: &str = "secrets";
-    pub const CONFIG_STORE: &str = "config";
-    pub const HTTP_CLIENT: &str = "http";
+    use crate::{
+        ConfigStore, HttpClient, PermissionCheck, SecretVault, ServiceKey, SystemPrompt,
+        ToolExecutor, ToolPresentation,
+    };
+
+    pub static TOOL_PRESENTATION: ServiceKey<dyn ToolPresentation> = ServiceKey::new("agent-tool-presentation");
+    pub static SYSTEM_PROMPT: ServiceKey<dyn SystemPrompt> = ServiceKey::new("system-prompt");
+    pub static NATIVE_EXECUTOR: ServiceKey<dyn ToolExecutor> = ServiceKey::new("native");
+    pub static PTC_EXECUTOR: ServiceKey<dyn ToolExecutor> = ServiceKey::new("ptc");
+    pub static TOOL_PERMISSION: ServiceKey<PermissionCheck> = ServiceKey::new("tool-permission");
+    pub static SECRET_VAULT: ServiceKey<dyn SecretVault> = ServiceKey::new("secrets");
+    pub static CONFIG_STORE: ServiceKey<dyn ConfigStore> = ServiceKey::new("config");
+    pub static HTTP_CLIENT: ServiceKey<dyn HttpClient> = ServiceKey::new("http");
 }
 
 pub use service_keys::{
-    DEFAULT_MODEL, NATIVE_EXECUTOR, PTC_EXECUTOR, REACT_RUNNER, SCOPE, SESSION,
-    CONFIG_STORE, HTTP_CLIENT, SECRET_VAULT, SYSTEM_PROMPT, TOOLS, TOOL_PERMISSION, TOOL_PRESENTATION,
+    CONFIG_STORE, HTTP_CLIENT, NATIVE_EXECUTOR, PTC_EXECUTOR, SECRET_VAULT, SYSTEM_PROMPT,
+    TOOL_PERMISSION, TOOL_PRESENTATION,
 };
+
+/// Id of the bundled ReAct runner (a runner id, not a service).
+pub const REACT_RUNNER: &str = "react";
 
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -544,6 +544,6 @@ fn the_plugin_registers_the_executor_under_the_ptc_key() {
     let plugin = PtcExecutorPlugin::default();
     assert!(matches!(
         plugin.manifest().registrations.as_slice(),
-        [RegistrationDecl::Service { name }] if name == sdk::PTC_EXECUTOR
+        [RegistrationDecl::Service { name }] if name == sdk::PTC_EXECUTOR.name()
     ));
 }

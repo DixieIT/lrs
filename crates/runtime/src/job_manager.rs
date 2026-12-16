@@ -4,7 +4,7 @@
 //! so dropping the stream drops the future and cancels the turn.
 
 use crate::Registry;
-use crate::locks::{lock, read, write};
+use locks::{lock, read, write};
 use async_channel::{Receiver, Sender, TrySendError};
 use futures_core::Stream;
 use protocol::{Effort, Event, JobId, Role, SessionId, SessionMessage};
@@ -108,6 +108,7 @@ impl EventSink for ChannelSink {
 enum Turn {
     Running(BoxFuture<'static, Result<()>>),
     Done(Result<()>),
+    /// The terminal event was yielded; the stream only returns `None` now.
     Ended,
 }
 
@@ -130,8 +131,6 @@ pub struct RunStream {
     /// The first message that could not be stored. It fails the job, unless
     /// the runner itself failed first.
     failure: Option<Error>,
-    cancelled: bool,
-    finished: bool,
     sessions: Arc<dyn SessionStore>,
     session_id: SessionId,
     job_id: JobId,
@@ -174,7 +173,7 @@ impl Stream for RunStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
         let this = self.get_mut();
         loop {
-            if this.finished {
+            if matches!(this.turn, Turn::Ended) {
                 return Poll::Ready(None);
             }
 
@@ -194,15 +193,7 @@ impl Stream for RunStream {
                 };
             }
 
-            // 2. Cancelled: dropping the turn's future stops the runner. The
-            //    job fails once, then the stream ends.
-            if this.cancelled {
-                this.turn = Turn::Ended;
-                this.finished = true;
-                return Poll::Ready(Some(this.terminal(Some(Error::Cancelled))));
-            }
-
-            // 3. Events the runner (or the handle) queued, in order.
+            // 2. Events the runner (or the handle) queued, in order.
             match this.events.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Step::Event(event))) => {
                     if let Some(message) = persisted(&event) {
@@ -211,15 +202,17 @@ impl Stream for RunStream {
                     }
                     return Poll::Ready(Some(event));
                 }
+                // Dropping the turn's future stops the runner; the job fails
+                // once, then the stream ends.
                 Poll::Ready(Some(Step::Cancel)) => {
-                    this.cancelled = true;
-                    continue;
+                    this.turn = Turn::Ended;
+                    return Poll::Ready(Some(this.terminal(Some(Error::Cancelled))));
                 }
                 // Empty for now, or closed: the runner decides what comes next.
                 Poll::Ready(None) | Poll::Pending => {}
             }
 
-            // 4. Drive the runner. It may emit while it runs, so its queue is
+            // 3. Drive the runner. It may emit while it runs, so its queue is
             //    checked again before reporting Pending.
             if let Turn::Running(run) = &mut this.turn {
                 if let Poll::Ready(outcome) = run.as_mut().poll(cx) {
@@ -232,7 +225,7 @@ impl Stream for RunStream {
                 continue;
             }
 
-            // 5. The runner is done and every event has been yielded. A runner
+            // 4. The runner is done and every event has been yielded. A runner
             //    error wins over a storage error.
             let error = match std::mem::replace(&mut this.turn, Turn::Ended) {
                 Turn::Done(Err(e)) => Some(e),
@@ -241,7 +234,6 @@ impl Stream for RunStream {
                     Some(Error::Internal("turn ended without an outcome".into()))
                 }
             };
-            this.finished = true;
             return Poll::Ready(Some(this.terminal(error)));
         }
     }
@@ -287,6 +279,11 @@ impl FsPort for DenyFs {
     }
 }
 
+/// The key of the executor named in config (`native`, `ptc`, or a plugin's own).
+fn executor_key(name: &str) -> sdk::ServiceKey<dyn sdk::ToolExecutor> {
+    sdk::ServiceKey::named(name)
+}
+
 impl JobManager {
     pub fn new(registry: Arc<Registry>, sessions: Arc<dyn SessionStore>) -> Self {
         Self::with_fs(registry, sessions, Arc::new(DenyFs))
@@ -298,7 +295,7 @@ impl JobManager {
             sessions,
             next_job_id: AtomicU64::new(0),
             fs,
-            executor_key: RwLock::new(sdk::NATIVE_EXECUTOR.to_string()),
+            executor_key: RwLock::new(sdk::NATIVE_EXECUTOR.name().to_string()),
         }
     }
 
@@ -306,7 +303,7 @@ impl JobManager {
     /// (`sdk::NATIVE_EXECUTOR` or `sdk::PTC_EXECUTOR`). The key must name a
     /// registered executor; a running turn keeps the one it started with.
     pub fn select_executor(&self, key: &str) -> Result<()> {
-        if self.registry.executor(key).is_none() {
+        if self.registry.get(&executor_key(key)).is_none() {
             return Err(Error::InvalidInput(format!("no executor registered as {key}")));
         }
         *write(&self.executor_key) = key.to_string();
@@ -316,7 +313,7 @@ impl JobManager {
     /// The executor new turns use: its service key and the port itself.
     pub fn executor(&self) -> Result<(String, Arc<dyn sdk::ToolExecutor>)> {
         let key = read(&self.executor_key).clone();
-        let executor = self.registry.executor(&key)
+        let executor = self.registry.get(&executor_key(&key))
             .ok_or_else(|| Error::Unavailable(format!("no executor registered as {key}")))?;
         Ok((key, executor))
     }
@@ -326,7 +323,7 @@ impl JobManager {
     /// stored in the session.
     async fn model_history(&self, session_id: &str, cwd: &str) -> Result<Vec<SessionMessage>> {
         let mut history = Vec::new();
-        if let Some(prompt) = self.registry.system_prompt() {
+        if let Some(prompt) = self.registry.get(&sdk::SYSTEM_PROMPT) {
             let scope = sdk::Scope { cwd: cwd.into(), session_id: session_id.into() };
             history.push(SessionMessage {
                 id: String::new(), role: Role::System, content: prompt.compose(&scope, &[]),
@@ -373,10 +370,10 @@ impl JobManager {
             .ok_or_else(|| Error::Unavailable("no ModelGateway registered".into()))?;
         let (_, executor) = self.executor()?;
         // Fail closed: without a permission decision no turn may run tools.
-        let permission = self.registry.permission()
+        let permission = self.registry.get(&sdk::TOOL_PERMISSION)
             .ok_or_else(|| Error::Unavailable("no tool permission policy registered".into()))?;
         // Without it tool results would reach the model unbounded.
-        let presentation = self.registry.presentation()
+        let presentation = self.registry.get(&sdk::TOOL_PRESENTATION)
             .ok_or_else(|| Error::Unavailable("no tool presentation registered".into()))?;
         self.sessions.push(session_id, Role::User, text.into()).await?;
 
@@ -424,8 +421,6 @@ impl JobManager {
             turn: Turn::Running(turn),
             persisting: None,
             failure: None,
-            cancelled: false,
-            finished: false,
             sessions: self.sessions.clone(),
             session_id: session,
             job_id: job_id.clone(),
@@ -444,7 +439,7 @@ mod tests {
     use protocol::SessionRow;
     use sdk::{
         AgentRunner, Chunk, ChunkStream, Contribution, Ctx, Disposer, ModelGateway, ModelInfo,
-        ProviderInfo, RegistrationDecl, ResolverManifest, SystemPrompt,
+        ProviderInfo, RegistrationDecl, ResolverManifest, Service, SystemPrompt,
         ToolExecutor, ToolOutput,
     };
     use serde_json::Value;
@@ -619,9 +614,9 @@ mod tests {
         registry.declare(ResolverManifest {
             id: "x".into(), name: "x".into(), version: "0".into(),
             registrations: vec![
-                RegistrationDecl::Service { name: sdk::NATIVE_EXECUTOR.into() },
-                RegistrationDecl::Service { name: sdk::TOOL_PERMISSION.into() },
-                RegistrationDecl::Service { name: sdk::TOOL_PRESENTATION.into() },
+                RegistrationDecl::Service { name: sdk::NATIVE_EXECUTOR.name().into() },
+                RegistrationDecl::Service { name: sdk::TOOL_PERMISSION.name().into() },
+                RegistrationDecl::Service { name: sdk::TOOL_PRESENTATION.name().into() },
             ],
             config_schema: None,
             inject: vec![],
@@ -629,22 +624,13 @@ mod tests {
         let mut ctx = LoaderCtx::new("x", registry.clone());
         let mut d = Disposer::default();
         let executor: Arc<dyn ToolExecutor> = Arc::new(TestExecutor);
-        d.push(ctx.effect(Contribution::Service {
-            name: sdk::NATIVE_EXECUTOR.into(),
-            service: Arc::new(executor),
-        }).unwrap());
+        d.push(ctx.effect(Contribution::Service(Service::new(&sdk::NATIVE_EXECUTOR, executor))).unwrap());
         if permission {
             let allow: Arc<sdk::PermissionCheck> = Arc::new(|_: &str, _: &Value| Ok(()));
-            d.push(ctx.effect(Contribution::Service {
-                name: sdk::TOOL_PERMISSION.into(),
-                service: Arc::new(allow),
-            }).unwrap());
+            d.push(ctx.effect(Contribution::Service(Service::new(&sdk::TOOL_PERMISSION, allow))).unwrap());
         }
         let verbatim: Arc<dyn sdk::ToolPresentation> = Arc::new(Verbatim);
-        d.push(ctx.effect(Contribution::Service {
-            name: sdk::TOOL_PRESENTATION.into(),
-            service: Arc::new(verbatim),
-        }).unwrap());
+        d.push(ctx.effect(Contribution::Service(Service::new(&sdk::TOOL_PRESENTATION, verbatim))).unwrap());
         std::mem::forget(d);
 
         let sessions: Arc<dyn SessionStore> = Arc::new(sessions);
@@ -703,9 +689,9 @@ mod tests {
     #[test]
     fn only_a_registered_executor_can_be_selected() {
         let (jobs, _) = fixture(test_runner());
-        assert_eq!(jobs.executor().unwrap().0, sdk::NATIVE_EXECUTOR);
-        assert!(jobs.select_executor(sdk::PTC_EXECUTOR).is_err());
-        assert!(jobs.select_executor(sdk::NATIVE_EXECUTOR).is_ok());
+        assert_eq!(jobs.executor().unwrap().0, sdk::NATIVE_EXECUTOR.name());
+        assert!(jobs.select_executor(sdk::PTC_EXECUTOR.name()).is_err());
+        assert!(jobs.select_executor(sdk::NATIVE_EXECUTOR.name()).is_ok());
     }
 
     #[test]
@@ -721,16 +707,13 @@ mod tests {
 
         jobs.registry.declare(ResolverManifest {
             id: "sp".into(), name: "sp".into(), version: "0".into(),
-            registrations: vec![RegistrationDecl::Service { name: sdk::SYSTEM_PROMPT.into() }],
+            registrations: vec![RegistrationDecl::Service { name: sdk::SYSTEM_PROMPT.name().into() }],
             config_schema: None,
             inject: vec![],
         });
         let mut ctx = LoaderCtx::new("sp", jobs.registry.clone());
         let prompt: Arc<dyn SystemPrompt> = Arc::new(Fixed);
-        std::mem::forget(ctx.effect(Contribution::Service {
-            name: sdk::SYSTEM_PROMPT.into(),
-            service: Arc::new(prompt),
-        }).unwrap());
+        std::mem::forget(ctx.effect(Contribution::Service(Service::new(&sdk::SYSTEM_PROMPT, prompt))).unwrap());
 
         block_on(sessions.push("s-0", Role::User, "hi".into())).unwrap();
         let preview = block_on(jobs.preview("s-0", "/p")).unwrap();

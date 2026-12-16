@@ -52,17 +52,14 @@ impl FunctionPlugin for PermissionPlugin {
             id: "tool-permission".into(),
             name: "tool-permission".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            registrations: vec![RegistrationDecl::Service { name: sdk::TOOL_PERMISSION.into() }],
+            registrations: vec![RegistrationDecl::Service { name: sdk::TOOL_PERMISSION.name().into() }],
             config_schema: None,
             inject: vec![],
         }
     }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let check: Arc<sdk::PermissionCheck> = Arc::new(permission_closure(self.policy.clone()));
-        let h = ctx.effect(Contribution::Service {
-            name: sdk::TOOL_PERMISSION.into(),
-            service: Arc::new(check),
-        })?;
+        let h = ctx.effect(Contribution::Service(sdk::Service::new(&sdk::TOOL_PERMISSION, check)))?;
         let mut d = Disposer::default();
         d.push(h);
         Ok(d)

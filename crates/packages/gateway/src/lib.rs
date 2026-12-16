@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+use locks::{lock, read, write};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -135,7 +136,7 @@ impl Gateway {
     /// The window a llama.cpp server was started with, as last fetched. No IO:
     /// [`Gateway::refresh_window`] fetches it on the async paths.
     fn cached_window(&self, endpoint: &Endpoint) -> u64 {
-        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.windows)
             .get(&endpoint.name).map_or(0, |(_, n)| *n)
     }
 
@@ -144,7 +145,7 @@ impl Gateway {
     /// use, not the one the model was trained for. A failure is remembered as 0
     /// for the same time, so a dead server is not asked on every call.
     async fn refresh_window(&self, endpoint: &Endpoint) {
-        let fresh = self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        let fresh = lock(&self.windows)
             .get(&endpoint.name)
             .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL);
         if fresh {
@@ -155,12 +156,12 @@ impl Gateway {
             Ok(body) => serde_json::from_slice::<Value>(&body).map_or(0, |props| props_window(&props)),
             Err(_) => 0,
         };
-        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.windows)
             .insert(endpoint.name.clone(), (Instant::now(), n));
     }
 
     fn key(&self, provider: &str) -> Result<String> {
-        if let Some(k) = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(provider) {
+        if let Some(k) = lock(&self.keys).get(provider) {
             return Ok(k.clone());
         }
         match self.secrets.get(&format!("{PROVIDER_KEY_PREFIX}{provider}"))? {
@@ -216,7 +217,7 @@ impl Gateway {
 
     async fn catalog(&self) -> Result<Vec<ModelInfo>> {
         let fresh = {
-            let cache = self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = read(&self.catalog);
             cache.as_ref().filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, list)| list.clone())
         };
         if let Some(list) = fresh {
@@ -257,7 +258,7 @@ impl Gateway {
         if out.is_empty() {
             return Err(last_error.unwrap_or(Error::Unavailable("no model catalog".into())));
         }
-        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), out.clone()));
+        *write(&self.catalog) = Some((Instant::now(), out.clone()));
         Ok(out)
     }
 
@@ -278,8 +279,8 @@ impl Gateway {
             return Err(err);
         }
         self.secrets.set(&format!("{PROVIDER_KEY_PREFIX}{provider}"), key)?;
-        self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(provider.into(), key.into());
-        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        lock(&self.keys).insert(provider.into(), key.into());
+        *write(&self.catalog) = None;
         Ok(())
     }
 
@@ -360,7 +361,7 @@ impl ModelGateway for Gateway {
         if endpoint.name == "llamacpp" {
             return self.cached_window(endpoint);
         }
-        self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        read(&self.catalog)
             .as_ref()
             .and_then(|(_, list)| list.iter().find(|m| m.id == model))
             .map_or(0, |m| m.context_limit)
@@ -875,29 +876,20 @@ impl FunctionPlugin for GatewayPlugin {
                 RegistrationDecl::Command { name: "connect".into() },
             ],
             config_schema: None,
-            inject: vec![sdk::SECRET_VAULT.into(), sdk::CONFIG_STORE.into(), sdk::HTTP_CLIENT.into()],
+            inject: vec![
+                sdk::SECRET_VAULT.name().into(),
+                sdk::CONFIG_STORE.name().into(),
+                sdk::HTTP_CLIENT.name().into(),
+            ],
         }
     }
 
     fn apply(&self, _config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
-        let vault = ctx.get(sdk::SECRET_VAULT)
-            .ok_or_else(|| Error::Unavailable("gateway needs SecretVault injection".into()))?;
-        let secrets: Arc<dyn SecretVault> = vault
-            .downcast_ref::<Arc<dyn SecretVault>>()
-            .cloned()
-            .ok_or_else(|| Error::InvalidInput("secrets dependency has wrong type".into()))?;
-        let store = ctx.get(sdk::CONFIG_STORE)
-            .ok_or_else(|| Error::Unavailable("gateway needs ConfigStore injection".into()))?;
-        let config: Arc<dyn ConfigStore> = store
-            .downcast_ref::<Arc<dyn ConfigStore>>()
-            .cloned()
-            .ok_or_else(|| Error::InvalidInput("config dependency has wrong type".into()))?;
-        let transport = ctx.get(sdk::HTTP_CLIENT)
-            .ok_or_else(|| Error::Unavailable("gateway needs HttpClient injection".into()))?;
-        let http: Arc<dyn HttpClient> = transport
-            .downcast_ref::<Arc<dyn HttpClient>>()
-            .cloned()
-            .ok_or_else(|| Error::InvalidInput("http dependency has wrong type".into()))?;
+        // Listed in `inject`, so the lifecycle applies this only once all three exist.
+        let missing = |what: &str| Error::Unavailable(format!("gateway needs {what}"));
+        let secrets = ctx.get(&sdk::SECRET_VAULT).ok_or_else(|| missing("a secret vault"))?;
+        let config = ctx.get(&sdk::CONFIG_STORE).ok_or_else(|| missing("a config store"))?;
+        let http = ctx.get(&sdk::HTTP_CLIENT).ok_or_else(|| missing("an HTTP client"))?;
 
         let gateway = Gateway::new(secrets, config, http);
         let mut d = Disposer::default();
@@ -918,7 +910,6 @@ impl FunctionPlugin for GatewayPlugin {
 mod tests {
     use super::*;
     use futures_lite::future::block_on;
-    use std::sync::PoisonError;
 
     #[test]
     fn parses_split_openai_tool_arguments_and_content() {
@@ -968,7 +959,7 @@ mod tests {
     impl HttpClient for Fake {
         fn send(&self, request: HttpRequest) -> BoxFuture<'static, Result<HttpResponse>> {
             let answer = (self.route)(&request);
-            self.seen.lock().unwrap_or_else(PoisonError::into_inner).push(request);
+            lock(&self.seen).push(request);
             Box::pin(async move { answer })
         }
     }
@@ -985,7 +976,7 @@ mod tests {
             if req.url.ends_with("/props") {
                 return Err(Error::Unavailable("no props".into()));
             }
-            slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+            lock(&slot).take()
                 .unwrap_or_else(|| Err(Error::Unavailable("spent".into())))
         })
     }
@@ -1039,7 +1030,7 @@ mod tests {
         // The catalog is fresh: asking again sends no request and keeps the window.
         block_on(gw.models()).unwrap();
         assert_eq!(gw.context_limit("llamacpp/m1"), 16384);
-        let seen = fake.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = lock(&fake.seen);
         let props: Vec<&str> = seen.iter().map(|r| r.url.as_str()).filter(|u| u.contains("props")).collect();
         assert_eq!(props, ["http://llama.test/props"], "the root, not /v1/props, asked once");
     }
@@ -1145,7 +1136,7 @@ mod tests {
         let gw = Gateway::new(Arc::new(secrets), Arc::new(Mem::default()), fake.clone());
         let ids: Vec<String> = block_on(gw.models()).unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["x/y"]);
-        let seen = fake.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = lock(&fake.seen);
         let hosted = seen.iter().find(|r| r.url == "https://openrouter.ai/api/v1/models").unwrap();
         assert_eq!(hosted.headers, [("Authorization".to_string(), "Bearer sk-test".to_string())]);
         assert!(seen.iter().all(|r| !r.url.contains("openai.com")), "no key, no request");
@@ -1264,12 +1255,12 @@ mod tests {
     #[derive(Default)]
     struct Mem(Mutex<HashMap<String, String>>);
     impl SecretVault for Mem {
-        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
-        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
+        fn get(&self, k: &str) -> Result<Option<String>> { Ok(lock(&self.0).get(k).cloned()) }
+        fn set(&self, k: &str, v: &str) -> Result<()> { lock(&self.0).insert(k.into(), v.into()); Ok(()) }
     }
     impl ConfigStore for Mem {
-        fn get(&self, k: &str) -> Result<Option<String>> { Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).cloned()) }
-        fn set(&self, k: &str, v: &str) -> Result<()> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k.into(), v.into()); Ok(()) }
+        fn get(&self, k: &str) -> Result<Option<String>> { Ok(lock(&self.0).get(k).cloned()) }
+        fn set(&self, k: &str, v: &str) -> Result<()> { lock(&self.0).insert(k.into(), v.into()); Ok(()) }
     }
 
     #[test]

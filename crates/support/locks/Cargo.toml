@@ -1,12 +1,9 @@
 [package]
-name = "agent-default-model"
+name = "locks"
+description = "Lock guards that recover from poisoning. No domain, no workspace dependencies."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
-[dependencies]
-protocol = { workspace = true }
-sdk = { workspace = true }
 
 [lints]
 workspace = true

@@ -13,6 +13,7 @@ use sdk::{
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use locks::lock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
@@ -123,11 +124,11 @@ impl Abort {
     }
     fn abort(&self, cause: CancelCause) {
         if !self.cancelled.swap(true, Ordering::SeqCst) {
-            *self.cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cause);
+            *lock(&self.cause) = Some(cause);
         }
     }
     fn cause(&self) -> Option<CancelCause> {
-        self.signal().then(|| self.cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).flatten()
+        self.signal().then(|| lock(&self.cause).clone()).flatten()
     }
     fn throw_if_aborted(&self) -> Result<()> {
         if self.signal() { Err(Error::Cancelled) } else { Ok(()) }
@@ -214,11 +215,11 @@ impl ReactLoopAgent {
     }
 
     pub fn status(&self) -> AgentStatus {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).phase.status()
+        lock(&self.state).phase.status()
     }
 
     pub fn on_status(&mut self, f: impl Fn(AgentStatus) + Send + Sync + 'static) {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status_listeners.push(Arc::new(f));
+        lock(&self.state).status_listeners.push(Arc::new(f));
     }
 
     fn set_phase(state: &mut AgentState, next: Phase) {
@@ -233,7 +234,7 @@ impl ReactLoopAgent {
     }
 
     pub fn send(&self, message: UserMessage, target: InboxTarget, wakeup: bool) {
-        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock(&self.state);
         let waking_after_abort = wakeup
             && !matches!(s.phase, Phase::Idle { .. })
             && s.phase.any_abort().is_some_and(Abort::signal);
@@ -255,7 +256,7 @@ impl ReactLoopAgent {
     }
 
     pub fn cancel(&self, cause: CancelCause, options: CancelOptions) {
-        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock(&self.state);
         if options == CancelOptions::Default {
             s.inbox.clear();
         }
@@ -272,7 +273,7 @@ impl ReactLoopAgent {
     }
 
     pub fn run_maintenance<T>(&self, job: impl FnOnce(&Abort) -> T) -> Result<T> {
-        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock(&self.state);
         let Phase::Idle { last_turn } = s.phase else {
             return Err(Error::Unavailable("agent already has active work".into()));
         };
@@ -355,7 +356,7 @@ impl ReactLoopAgent {
                 created_at: 0, tool_calls: Vec::new(),
             });
         }
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).turn_messages = std::mem::take(&mut flight.messages);
+        lock(&self.state).turn_messages = std::mem::take(&mut flight.messages);
     }
 
     fn model_for(&self, tc: &TurnContext<'_>) -> Result<String> {
@@ -379,11 +380,11 @@ impl ReactLoopAgent {
             // No abort check here: `step` polls before it calls the model and
             // closes the conversation, which an early return would skip.
             {
-                let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut s = lock(&self.state);
                 Self::sync_controller(&mut s, tc, sink);
             }
             let step = {
-                let s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let s = lock(&self.state);
                 match s.phase {
                     Phase::Running { step, .. } => step + 1,
                     Phase::Idle { .. } | Phase::Maintenance { .. } => {
@@ -392,7 +393,7 @@ impl ReactLoopAgent {
                 }
             };
             let (claimed, added) = {
-                let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut s = lock(&self.state);
                 let claimed = s.inbox.claim(turn, 16);
                 if step == 1 && !s.history_seeded {
                     s.turn_messages = tc.history.to_vec();
@@ -430,7 +431,7 @@ impl ReactLoopAgent {
 
             debug!(agent = %self.id, turn, step, "step start");
             {
-                let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut s = lock(&self.state);
                 if let Phase::Running { step: x, .. } = &mut s.phase { *x = step; }
             }
 
@@ -453,7 +454,7 @@ impl ReactLoopAgent {
             // A steer queued during the model call or its tools is not in the
             // inbox yet; without this sync the turn would end and strand it.
             let pending = {
-                let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut s = lock(&self.state);
                 Self::sync_controller(&mut s, tc, sink);
                 s.inbox.next_step_len()
             };
@@ -465,9 +466,9 @@ impl ReactLoopAgent {
         }
 
         debug!(agent = %self.id, turn, ?ending, "turn end");
-        let more = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).inbox.has_pending();
+        let more = lock(&self.state).inbox.has_pending();
         if more {
-            let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = lock(&self.state);
             if let Phase::Running { step, wake_requested, .. } = &mut s.phase {
                 *wake_requested = false;
                 *step = 0;
@@ -490,14 +491,14 @@ impl ReactLoopAgent {
         selection: &str,
     ) -> Result<StepEnd> {
         let mut flight = InFlight {
-            messages: self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).turn_messages.clone(),
+            messages: lock(&self.state).turn_messages.clone(),
             text: String::new(),
             unanswered: Vec::new(),
         };
         let end = self.run_step(tc, sink, abort, selection, &mut flight).await;
         match &end {
             Ok(_) => {
-                self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).turn_messages = std::mem::take(&mut flight.messages);
+                lock(&self.state).turn_messages = std::mem::take(&mut flight.messages);
             }
             Err(error) => {
                 let cause = if matches!(error, Error::Cancelled) {
@@ -660,7 +661,7 @@ impl ReactLoopAgent {
     /// The body of `AgentRunner::run`: dropping its future cancels the turn.
     async fn drive(&self, tc: &TurnContext<'_>, sink: &dyn EventSink) -> Result<()> {
         let turn = {
-            let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = lock(&self.state);
             // Every job hands over the whole session history, so each run
             // reseeds from it; the guard only spans the turns of one run.
             s.history_seeded = false;
@@ -690,7 +691,7 @@ impl ReactLoopAgent {
 
         // Return to Idle on every path, so a failed turn never leaves the
         // agent stuck in Running for the next job.
-        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock(&self.state);
         if let Phase::Running { turn, wake_requested, .. } = s.phase {
             Self::set_phase(&mut s, Phase::Idle { last_turn: turn });
             if wake_requested && s.inbox.has_pending() {
@@ -867,11 +868,11 @@ mod tests {
         steers: Arc<Mutex<Vec<String>>>,
     }
     impl TestController {
-        fn steer(&self, text: &str) { self.steers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(text.into()); }
+        fn steer(&self, text: &str) { lock(&self.steers).push(text.into()); }
     }
     impl sdk::TurnControl for TestController {
         fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::SeqCst) }
-        fn take_steers(&self) -> Vec<String> { std::mem::take(&mut *self.steers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) }
+        fn take_steers(&self) -> Vec<String> { std::mem::take(&mut *lock(&self.steers)) }
     }
 
     struct EchoTool;
@@ -928,12 +929,12 @@ mod tests {
     #[derive(Default)]
     struct CollectSink { events: Mutex<Vec<Event>> }
     impl EventSink for CollectSink {
-        fn emit(&self, event: Event) { self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event); }
+        fn emit(&self, event: Event) { lock(&self.events).push(event); }
     }
     impl CollectSink {
         /// What the conversation gained, as (role, id, content).
         fn messages(&self) -> Vec<(Role, String, String)> {
-            self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|e| match e {
+            lock(&self.events).iter().filter_map(|e| match e {
                 Event::MessageAdded { message } =>
                     Some((message.role, message.id.clone(), message.content.clone())),
                 Event::TextDelta { .. } | Event::Thinking { .. } | Event::ToolCallStart { .. } | Event::ToolCallEnd { .. } | Event::WidgetUpdated { .. } | Event::JobFinished { .. } | Event::JobFailed { .. } | Event::ApprovalRequired { .. } | Event::Steered { .. } | Event::Usage { .. } | Event::Heartbeat => None,
@@ -974,7 +975,7 @@ mod tests {
         agent.run_blocking(&tc, &sink).unwrap();
 
         assert!(saw.load(Ordering::SeqCst), "second call must see the tool result");
-        let events = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let events = lock(&sink.events);
         assert!(events.iter().any(|e| matches!(e, Event::ToolCallStart { name, .. } if name == "echo")));
         assert!(events.iter().any(|e| matches!(e, Event::ToolCallEnd { output, .. } if output == "hello")));
         assert!(events.iter().any(|e| matches!(e, Event::TextDelta { text } if text == "done")));
@@ -1004,7 +1005,7 @@ mod tests {
                         self.saw_steer.store(true, Ordering::SeqCst);
                     }
                     if n == 0 {
-                        self.steers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push("late note".into());
+                        lock(&self.steers).push("late note".into());
                     }
                     Ok(model_stream(vec![Ok(Chunk::TextDelta("done".into())), Ok(Chunk::Done)]))
                 })
@@ -1024,8 +1025,8 @@ mod tests {
 
         assert_eq!(gw.calls.load(Ordering::SeqCst), 2, "the steer must cost one more step");
         assert!(gw.saw_steer.load(Ordering::SeqCst), "the model must receive the steer");
-        assert!(ctrl.steers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty(), "nothing is left for the next run");
-        let announced: Vec<String> = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|e| match e {
+        assert!(lock(&ctrl.steers).is_empty(), "nothing is left for the next run");
+        let announced: Vec<String> = lock(&sink.events).iter().filter_map(|e| match e {
             Event::Steered { text } => Some(text.clone()),
             Event::TextDelta { .. } | Event::Thinking { .. } | Event::ToolCallStart { .. } | Event::ToolCallEnd { .. } | Event::WidgetUpdated { .. } | Event::JobFinished { .. } | Event::JobFailed { .. } | Event::ApprovalRequired { .. } | Event::MessageAdded { .. } | Event::Usage { .. } | Event::Heartbeat => None,
         }).collect();
@@ -1305,7 +1306,7 @@ mod tests {
         agent.followup(UserMessage::user("go"));
         agent.run_blocking(&context(&WindowGateway, &ctrl), &sink).unwrap();
 
-        let usage: Vec<(u64, u64, u64)> = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|e| match e {
+        let usage: Vec<(u64, u64, u64)> = lock(&sink.events).iter().filter_map(|e| match e {
             Event::Usage { input_tokens, output_tokens, context_limit } =>
                 Some((*input_tokens, *output_tokens, *context_limit)),
             Event::TextDelta { .. } | Event::Thinking { .. } | Event::ToolCallStart { .. } | Event::ToolCallEnd { .. } | Event::WidgetUpdated { .. } | Event::JobFinished { .. } | Event::JobFailed { .. } | Event::ApprovalRequired { .. } | Event::Steered { .. } | Event::MessageAdded { .. } | Event::Heartbeat => None,
@@ -1357,12 +1358,12 @@ mod tests {
         let a = ReactLoopAgent::new("s1", 0);
         a.followup(UserMessage::user("first"));
         a.cancel(CancelCause::User, CancelOptions::Default);
-        assert!(!a.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).inbox.has_pending());
+        assert!(!lock(&a.state).inbox.has_pending());
 
         let b = ReactLoopAgent::new("s2", 0);
         b.followup(UserMessage::user("first"));
         b.cancel(CancelCause::User, CancelOptions::KeepInbox);
-        assert!(b.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).inbox.has_pending());
+        assert!(lock(&b.state).inbox.has_pending());
     }
 
     #[test]
@@ -1400,18 +1401,18 @@ mod tests {
             fn effect(&mut self, contribution: Contribution) -> Result<sdk::RegistrationHandle> {
                 let kind = match contribution {
                     Contribution::Runner { .. } => "runner",
-                    Contribution::Service { .. } => "service",
+                    Contribution::Service(_) => "service",
                     Contribution::Tool { .. } | Contribution::Command { .. } | Contribution::Widget { .. }
                     | Contribution::Capability { .. } | Contribution::Mcp { .. } | Contribution::Skill { .. }
                     | Contribution::Hook { .. } | Contribution::Gateway { .. } => "other",
                 };
-                self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(kind.into());
+                lock(&self.seen).push(kind.into());
                 Ok(sdk::RegistrationHandle::new(|| {}))
             }
             fn on(&mut self, _e: &'static str, _h: Box<dyn Fn(&dyn std::any::Any) + Send + Sync>) -> Result<sdk::RegistrationHandle> {
                 Ok(sdk::RegistrationHandle::new(|| {}))
             }
-            fn get(&self, _n: &str) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> { None }
+            fn lookup(&self, _n: &str) -> Option<sdk::Service> { None }
         }
 
         let plugin = ReactLoopPlugin::new(ReactLoopAgent::new("s1", 0));
@@ -1475,7 +1476,7 @@ mod tests {
             fn stream<'a>(&'a self, _: &'a str, msgs: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
                     let last = msgs.last().map(|m| m.content.clone()).unwrap_or_default();
-                    self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(last);
+                    lock(&self.0).push(last);
                     Ok(model_stream(vec![Ok(Chunk::TextDelta("ok".into())), Ok(Chunk::Done)]))
                 })
             }
@@ -1499,7 +1500,7 @@ mod tests {
             };
             agent.run_blocking(&tc, &CollectSink::default()).unwrap();
         }
-        assert_eq!(*gw.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(*lock(&gw.0), vec!["first".to_string(), "second".to_string()]);
     }
 
     #[test]
@@ -1546,7 +1547,7 @@ mod tests {
             fn default_model(&self) -> Option<String> { Some("m".into()) }
             fn stream<'a>(&'a self, _: &'a str, msgs: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
-                    let mut calls = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut calls = lock(&self.0);
                     calls.push(msgs.to_vec());
                     let chunks = if calls.len() == 1 {
                         vec![
@@ -1577,7 +1578,7 @@ mod tests {
         };
         let sink = CollectSink::default();
         ReactLoopAgent::new("s1", 0).run_blocking(&tc, &sink).unwrap();
-        let calls = gw.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = lock(&gw.0);
         let second = &calls[1];
         let roles: Vec<Role> = second.iter().map(|m| m.role).collect();
         assert_eq!(roles, [Role::User, Role::Assistant, Role::Tool, Role::Tool]);
@@ -1588,7 +1589,7 @@ mod tests {
         // The model gets the presentation's rendering: failure marked, size capped…
         assert_eq!(second[3].content, "Error: the arguments are no");
         // …while the frontend's event carries the whole output.
-        let events = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let events = lock(&sink.events);
         assert!(events.iter().any(|e| matches!(
             e, Event::ToolCallEnd { id, output, failed: true }
                 if id.as_str() == "c2" && output.starts_with("the arguments are not valid JSON (")

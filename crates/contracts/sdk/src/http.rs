@@ -1,5 +1,5 @@
 //! Outbound HTTP as a port. Packages ask the host for a client through
-//! `ctx.get(service_keys::HTTP_CLIENT)`; the transport itself lives outside.
+//! `ctx.get(&sdk::HTTP_CLIENT)`; the transport itself lives outside.
 
 use crate::{BoxFuture, BoxStream, Result};
 use std::time::Duration;

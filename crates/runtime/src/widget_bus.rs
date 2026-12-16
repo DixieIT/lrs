@@ -1,6 +1,6 @@
 //! Per-session widget state; implements the SDK `WidgetSink`.
 
-use crate::locks::{read, write};
+use locks::{read, write};
 use protocol::{SessionId, WidgetRow};
 use sdk::WidgetSink;
 use std::collections::HashMap;

@@ -6,17 +6,8 @@ use protocol::{Role, SessionId, SessionMessage, SessionRow};
 use sdk::{BoxFuture, Error, Result, SessionStore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-/// Lock access that survives poisoning: a panic in one call must not make
-/// every later call fail, and the map is still consistent to read.
-fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner)
-}
+use locks::{read, write};
+use std::sync::RwLock;
 
 #[derive(Default)]
 pub struct InMemorySessionStore {
