@@ -1,15 +1,14 @@
 //! Plugin topology, resolver manifest and registration-as-effect.
 //!
-//! A package is ONE of two mutually exclusive forms:
-//! - `Service`: a single default-exported service class (`impl Service`).
-//! - `FunctionPlugin`: named exports `NAME`, `inject`, `Config`, `apply`.
-//!   Mixing the forms makes the Loader discard the function plugin's namespace.
+//! A package exports one form: a `FunctionPlugin`. Its `manifest()` is the
+//! single source of truth for what it is, what it contributes and what
+//! services it injects. Lifecycle (activation, disposal, forks) is the
+//! runtime's job.
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::any::Any;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -37,21 +36,13 @@ pub struct ResolverManifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    pub form: PluginForm,
     /// Every contribution this package may make. Undeclared effects are rejected.
     pub registrations: Vec<RegistrationDecl>,
+    /// Config schema (JSON Schema). Validated before `apply`; failure = Failed.
     pub config_schema: Option<Value>,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginForm {
-    Service,
-    Function,
-}
-
-pub trait PluginManifest {
-    fn manifest() -> ResolverManifest;
+    /// Service keys (`sdk::service_keys`) this plugin reads with `ctx.get`.
+    /// The runtime applies the plugin only once all of them are available.
+    pub inject: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -132,31 +123,12 @@ pub trait Ctx: Send + Sync {
     fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
 }
 
-#[derive(Default)]
-pub struct InjectCtx<'a> {
-    injections: Vec<&'a str>,
-    config: HashMap<&'a str, Value>,
-}
-
-impl<'a> InjectCtx<'a> {
-    pub fn inject(&mut self, name: &'a str) -> Arc<dyn Any + Send + Sync> {
-        self.injections.push(name);
-        Arc::new(())
-    }
-    pub fn declare(&mut self, name: &'a str, value: Value) { self.config.insert(name, value); }
-    pub fn injections(&self) -> &[&'a str] { &self.injections }
-}
-
-// ---------------------------------------------------------------------------
-// The two legal package forms.
-// ---------------------------------------------------------------------------
-
-pub trait Service: PluginManifest + Send + Sync {
-    fn build(config: &Config, ctx: &InjectCtx) -> Result<Self> where Self: Sized;
-}
-
+/// Manifest in code, apply in code. The runtime owns every instance's
+/// `Disposer`; dropping it undoes the instance's contributions.
 pub trait FunctionPlugin: Send + Sync {
-    fn name(&self) -> &str;
-    fn registrations(&self) -> Vec<RegistrationDecl> { Vec::new() }
+    /// Called on registration and again on every activation. Must be pure.
+    fn manifest(&self) -> ResolverManifest;
+    /// Contribute through `ctx`. When this runs, `ctx.get(k)` is `Some` for
+    /// every `k` in `manifest().inject`.
     fn apply(&self, config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer>;
 }

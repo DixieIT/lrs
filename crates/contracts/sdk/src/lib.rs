@@ -24,9 +24,8 @@ pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use mcp::McpProvider;
 pub use plugin::{
-    Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, InjectCtx,
-    PluginForm, PluginManifest, RegistrationDecl, RegistrationHandle, ResolverManifest,
-    Service,
+    Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, RegistrationDecl,
+    RegistrationHandle, ResolverManifest,
 };
 pub use runner::{AgentRunner, TurnContext, TurnControl};
 pub use session::SessionStore;

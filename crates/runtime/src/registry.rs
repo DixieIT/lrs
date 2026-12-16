@@ -32,6 +32,10 @@ pub struct Registry {
     mcp: RwLock<HashMap<String, Arc<dyn McpProvider>>>,
     skills: RwLock<HashMap<String, Arc<dyn SkillProvider>>>,
     services: RwLock<HashMap<String, Arc<dyn Any + Send + Sync>>>,
+    /// Generation of each registered service: a new registration under a key
+    /// is a replacement, which the lifecycle re-evaluates dependents for.
+    service_gen: RwLock<HashMap<String, u64>>,
+    next_gen: AtomicU64,
     /// Host-provided dependencies injected into packages via `ctx.get(name)`.
     dependencies: RwLock<HashMap<String, Arc<dyn Any + Send + Sync>>>,
     hooks: RwLock<HashMap<u64, (&'static str, Arc<Hook>)>>,
@@ -60,6 +64,16 @@ impl Registry {
             sdk::CONFIG_STORE => read(&self.config).as_ref().map(|c| Arc::new(c.clone()) as Arc<dyn Any + Send + Sync>),
             _ => read(&self.dependencies).get(name).cloned(),
         }
+    }
+
+    /// Host dependency or plugin-registered service under `name`. What `ctx.get` returns.
+    pub fn lookup(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.dependency(name).or_else(|| read(&self.services).get(name).cloned())
+    }
+
+    /// Generation of the service under `name`; 0 when none is registered.
+    pub fn generation(&self, name: &str) -> u64 {
+        read(&self.service_gen).get(name).copied().unwrap_or(0)
     }
 
     pub fn set_vault(&self, vault: Arc<dyn sdk::SecretVault>) {
@@ -222,8 +236,10 @@ impl Registry {
                 Ok(UndoKey::Runner(key))
             }
             Contribution::Service { name, service } => {
+                let version = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 write(&self.services).insert(name.clone(), service);
-                Ok(UndoKey::Service(name))
+                write(&self.service_gen).insert(name.clone(), version);
+                Ok(UndoKey::Service { name, version })
             }
             Contribution::Hook { event, handler } => {
                 let id = self.next_hook_id.fetch_add(1, Ordering::SeqCst);
@@ -241,7 +257,13 @@ impl Registry {
             UndoKey::Capability(k) => { write(&self.capabilities).remove(k); }
             UndoKey::Mcp(k) => { write(&self.mcp).remove(k); }
             UndoKey::Skill(k) => { write(&self.skills).remove(k); }
-            UndoKey::Service(k) => { write(&self.services).remove(k); }
+            UndoKey::Service { name, version } => {
+                // A replaced service is not removed by the replaced registration's undo.
+                if self.generation(name) == *version {
+                    write(&self.services).remove(name);
+                    write(&self.service_gen).remove(name);
+                }
+            }
             UndoKey::Gateway(k) => {
                 write(&self.gateways).remove(k);
                 if read(&self.active_gateway).as_deref() == Some(k.as_str()) {
@@ -269,7 +291,7 @@ impl Registry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UndoKey {
     Tool(String), Command(String), Widget(String), Capability(String),
-    Service(String), Gateway(String), Runner(String), Hook(u64), Mcp(String), Skill(String),
+    Service { name: String, version: u64 }, Gateway(String), Runner(String), Hook(u64), Mcp(String), Skill(String),
 }
 
 /// The `Ctx` handed to a package. Bound to one plugin id: every effect is
@@ -302,7 +324,7 @@ impl Ctx for LoaderCtx {
     }
 
     fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.registry.dependency(name)
+        self.registry.lookup(name)
     }
 }
 
@@ -316,7 +338,7 @@ mod tests {
     fn manifest(id: &str, registrations: Vec<RegistrationDecl>) -> ResolverManifest {
         ResolverManifest {
             id: id.into(), name: id.into(), version: "0".into(),
-            form: sdk::PluginForm::Function, registrations, config_schema: None,
+            registrations, config_schema: None, inject: vec![],
         }
     }
 

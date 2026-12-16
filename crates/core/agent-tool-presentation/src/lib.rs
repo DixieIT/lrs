@@ -4,9 +4,8 @@
 //! contains no UI, transport or implementation vocabulary.
 
 use sdk::{
-    Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm, PluginManifest,
-    RegistrationDecl, ResolverManifest, Result, ToolOutput, ToolPresentation,
-    TOOL_PRESENTATION,
+    Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, RegistrationDecl,
+    ResolverManifest, Result, ToolOutput, ToolPresentation, TOOL_PRESENTATION,
 };
 use serde_json::Value;
 
@@ -94,19 +93,6 @@ impl ToolPresentation for AgentToolPresentation {
     }
 }
 
-impl PluginManifest for AgentToolPresentation {
-    fn manifest() -> ResolverManifest {
-        ResolverManifest {
-            id: TOOL_PRESENTATION.into(),
-            name: TOOL_PRESENTATION.into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
-            registrations: vec![RegistrationDecl::Service { name: TOOL_PRESENTATION.into() }],
-            config_schema: None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct AgentToolPresentationPlugin {
     presentation: AgentToolPresentation,
@@ -117,8 +103,16 @@ impl AgentToolPresentationPlugin {
 }
 
 impl FunctionPlugin for AgentToolPresentationPlugin {
-    fn name(&self) -> &str { TOOL_PRESENTATION }
-    fn registrations(&self) -> Vec<RegistrationDecl> { AgentToolPresentation::manifest().registrations }
+    fn manifest(&self) -> ResolverManifest {
+        ResolverManifest {
+            id: TOOL_PRESENTATION.into(),
+            name: TOOL_PRESENTATION.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            registrations: vec![RegistrationDecl::Service { name: TOOL_PRESENTATION.into() }],
+            config_schema: None,
+            inject: vec![],
+        }
+    }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let presentation: std::sync::Arc<dyn ToolPresentation> = std::sync::Arc::new(self.presentation);
         let h = ctx.effect(Contribution::Service {

@@ -220,7 +220,7 @@ fn the_powershell_fallback_runs_commands_in_utf8_and_reports_exit_codes() {
 fn the_plugin_registers_the_bash_tool() {
     let plugin = ToolShellPlugin::new(Shell::Sh);
     assert!(matches!(
-        plugin.registrations().as_slice(),
+        plugin.manifest().registrations.as_slice(),
         [RegistrationDecl::Tool { name }] if name == BASH
     ));
 }

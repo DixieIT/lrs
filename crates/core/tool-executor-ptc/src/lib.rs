@@ -26,7 +26,7 @@ use heap::MeteredHeap;
 use rquickjs::{Context, Function, Runtime};
 use sdk::{
     BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PermissionCheck,
-    PluginForm, PluginManifest, RegistrationDecl, ResolverManifest, Result, Tool, ToolContext,
+    RegistrationDecl, ResolverManifest, Result, Tool, ToolContext,
     ToolExecutor, ToolOutput,
 };
 use serde_json::{json, Value};
@@ -494,19 +494,6 @@ fn describe_exception(value: rquickjs::Value<'_>) -> String {
 // Registration
 // ---------------------------------------------------------------------------
 
-impl PluginManifest for ToolExecutorPtc {
-    fn manifest() -> ResolverManifest {
-        ResolverManifest {
-            id: "tool-executor-ptc".into(),
-            name: "tool-executor-ptc".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
-            registrations: vec![RegistrationDecl::Service { name: sdk::PTC_EXECUTOR.into() }],
-            config_schema: None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct PtcExecutorPlugin {
     limits: PtcLimits,
@@ -517,8 +504,16 @@ impl PtcExecutorPlugin {
 }
 
 impl FunctionPlugin for PtcExecutorPlugin {
-    fn name(&self) -> &str { "tool-executor-ptc" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { ToolExecutorPtc::manifest().registrations }
+    fn manifest(&self) -> ResolverManifest {
+        ResolverManifest {
+            id: "tool-executor-ptc".into(),
+            name: "tool-executor-ptc".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            registrations: vec![RegistrationDecl::Service { name: sdk::PTC_EXECUTOR.into() }],
+            config_schema: None,
+            inject: vec![],
+        }
+    }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         // Registered as `Arc<dyn ToolExecutor>`, the shape the runtime resolves.
         let executor: Arc<dyn ToolExecutor> = Arc::new(ToolExecutorPtc::new(self.limits));

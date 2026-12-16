@@ -1,7 +1,7 @@
 //! Service: the system instructions every turn starts with.
 use sdk::{
-    Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm, PluginManifest,
-    RegistrationDecl, ResolverManifest, Result, Scope, SystemPrompt as SystemPromptPort,
+    Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl, ResolverManifest,
+    Result, Scope, SystemPrompt as SystemPromptPort,
 };
 use std::sync::Arc;
 
@@ -21,23 +21,18 @@ impl SystemPromptPort for SystemPrompt {
     }
 }
 
-impl PluginManifest for SystemPrompt {
-    fn manifest() -> ResolverManifest {
+pub struct SystemPromptPlugin;
+impl FunctionPlugin for SystemPromptPlugin {
+    fn manifest(&self) -> ResolverManifest {
         ResolverManifest {
             id: "system-prompt".into(),
             name: "system-prompt".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
             registrations: vec![RegistrationDecl::Service { name: sdk::SYSTEM_PROMPT.into() }],
             config_schema: None,
+            inject: vec![],
         }
     }
-}
-
-pub struct SystemPromptPlugin;
-impl FunctionPlugin for SystemPromptPlugin {
-    fn name(&self) -> &str { "system-prompt" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { SystemPrompt::manifest().registrations }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         // Registered as `Arc<dyn SystemPrompt>`, the shape the runtime resolves.
         let prompt: Arc<dyn SystemPromptPort> = Arc::new(SystemPrompt);

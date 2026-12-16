@@ -444,7 +444,7 @@ mod tests {
     use protocol::SessionRow;
     use sdk::{
         AgentRunner, Chunk, ChunkStream, Contribution, Ctx, Disposer, ModelGateway, ModelInfo,
-        PluginForm, ProviderInfo, RegistrationDecl, ResolverManifest, SystemPrompt,
+        ProviderInfo, RegistrationDecl, ResolverManifest, SystemPrompt,
         ToolExecutor, ToolOutput,
     };
     use serde_json::Value;
@@ -598,9 +598,9 @@ mod tests {
         let registry = Arc::new(Registry::default());
         registry.declare(ResolverManifest {
             id: "g".into(), name: "g".into(), version: "0".into(),
-            form: PluginForm::Function,
             registrations: vec![RegistrationDecl::Gateway { name: "g".into() }],
             config_schema: None,
+            inject: vec![],
         });
         let mut ctx = LoaderCtx::new("g", registry.clone());
         let mut d = Disposer::default();
@@ -608,9 +608,9 @@ mod tests {
         std::mem::forget(d);
         registry.declare(ResolverManifest {
             id: "r".into(), name: "r".into(), version: "0".into(),
-            form: PluginForm::Function,
             registrations: vec![RegistrationDecl::Runner { name: "r".into() }],
             config_schema: None,
+            inject: vec![],
         });
         let mut ctx = LoaderCtx::new("r", registry.clone());
         let mut d = Disposer::default();
@@ -618,13 +618,13 @@ mod tests {
         std::mem::forget(d);
         registry.declare(ResolverManifest {
             id: "x".into(), name: "x".into(), version: "0".into(),
-            form: PluginForm::Function,
             registrations: vec![
                 RegistrationDecl::Service { name: sdk::NATIVE_EXECUTOR.into() },
                 RegistrationDecl::Service { name: sdk::TOOL_PERMISSION.into() },
                 RegistrationDecl::Service { name: sdk::TOOL_PRESENTATION.into() },
             ],
             config_schema: None,
+            inject: vec![],
         });
         let mut ctx = LoaderCtx::new("x", registry.clone());
         let mut d = Disposer::default();
@@ -721,9 +721,9 @@ mod tests {
 
         jobs.registry.declare(ResolverManifest {
             id: "sp".into(), name: "sp".into(), version: "0".into(),
-            form: PluginForm::Function,
             registrations: vec![RegistrationDecl::Service { name: sdk::SYSTEM_PROMPT.into() }],
             config_schema: None,
+            inject: vec![],
         });
         let mut ctx = LoaderCtx::new("sp", jobs.registry.clone());
         let prompt: Arc<dyn SystemPrompt> = Arc::new(Fixed);

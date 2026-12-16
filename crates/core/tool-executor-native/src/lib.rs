@@ -2,8 +2,8 @@
 //! tool, and respects cancellation from the injected `ToolContext`.
 
 use sdk::{
-    BoxFuture, Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm, PluginManifest,
-    RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolExecutor, ToolOutput,
+    BoxFuture, Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl,
+    ResolverManifest, Result, Tool, ToolContext, ToolExecutor, ToolOutput,
 };
 use serde_json::Value;
 
@@ -74,26 +74,16 @@ impl Default for NativeExecutorPlugin {
     }
 }
 
-impl sdk::PluginManifest for NativeExecutorPlugin {
-    fn manifest() -> ResolverManifest {
+impl FunctionPlugin for NativeExecutorPlugin {
+    fn manifest(&self) -> ResolverManifest {
         ResolverManifest {
             id: "tool-executor-native".into(),
             name: "tool-executor-native".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
             registrations: vec![RegistrationDecl::Service { name: "native".into() }],
             config_schema: None,
+            inject: vec![],
         }
-    }
-}
-
-impl FunctionPlugin for NativeExecutorPlugin {
-    fn name(&self) -> &str {
-        "tool-executor-native"
-    }
-
-    fn registrations(&self) -> Vec<RegistrationDecl> {
-        Self::manifest().registrations
     }
 
     fn apply(&self, _config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {

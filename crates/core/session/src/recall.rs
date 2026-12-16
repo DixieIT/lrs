@@ -6,8 +6,8 @@
 use crate::sqlite::SqliteSessionStore;
 use protocol::{CommandResult, CommandSpec, Role, SessionId};
 use sdk::{
-    BoxFuture, CommandContext, Config, Contribution, Ctx, Disposer, FunctionPlugin, PluginForm,
-    PluginManifest, RegistrationDecl, ResolverManifest, Result, SlashCommandHandler,
+    BoxFuture, CommandContext, Config, Contribution, Ctx, Disposer, FunctionPlugin,
+    RegistrationDecl, ResolverManifest, Result, SlashCommandHandler,
 };
 use std::sync::Arc;
 
@@ -76,19 +76,6 @@ fn render(query: &str, hits: &[Recall]) -> String {
     out.join("\n")
 }
 
-impl PluginManifest for RecallCommand {
-    fn manifest() -> ResolverManifest {
-        ResolverManifest {
-            id: "session".into(),
-            name: "session".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
-            registrations: vec![RegistrationDecl::Command { name: RECALL_COMMAND.into() }],
-            config_schema: None,
-        }
-    }
-}
-
 /// Registers `/recall` over the store the composition root opened.
 pub struct SessionRecallPlugin {
     store: Arc<SqliteSessionStore>,
@@ -101,8 +88,16 @@ impl SessionRecallPlugin {
 }
 
 impl FunctionPlugin for SessionRecallPlugin {
-    fn name(&self) -> &str { "session" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { RecallCommand::manifest().registrations }
+    fn manifest(&self) -> ResolverManifest {
+        ResolverManifest {
+            id: "session".into(),
+            name: "session".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            registrations: vec![RegistrationDecl::Command { name: RECALL_COMMAND.into() }],
+            config_schema: None,
+            inject: vec![],
+        }
+    }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let mut d = Disposer::default();
         d.push(ctx.effect(Contribution::Command { handler: Box::new(RecallCommand::new(self.store.clone())) })?);
@@ -144,7 +139,7 @@ mod tests {
     fn the_plugin_declares_the_command_it_registers() {
         let plugin = SessionRecallPlugin::new(Arc::new(SqliteSessionStore::in_memory().unwrap()));
         assert!(matches!(
-            plugin.registrations().as_slice(),
+            plugin.manifest().registrations.as_slice(),
             [RegistrationDecl::Command { name }] if name == RECALL_COMMAND
         ));
     }

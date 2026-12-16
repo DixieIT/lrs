@@ -46,8 +46,8 @@ const EDGE_RULES: &[Rule] = &[
     Rule { id: "E2", text: "sdk -> protocol only", bad: |from, to| from == Class::Sdk && to != Class::Protocol },
     Rule {
         id: "K",
-        text: "runtime -> protocol, sdk only",
-        bad: |from, to| from == Class::Runtime && !matches!(to, Class::Protocol | Class::Sdk),
+        text: "runtime -> protocol, sdk, support only",
+        bad: |from, to| from == Class::Runtime && !matches!(to, Class::Protocol | Class::Sdk | Class::Support),
     },
     Rule {
         id: "C1",
@@ -78,20 +78,9 @@ const EDGE_RULES: &[Rule] = &[
 /// File rules: checked on disk, not on edges.
 const FILE_RULES: &[(&str, &str)] = &[
     (
-        "C4",
-        "package src/lib.rs has `impl FunctionPlugin for` or `impl PluginManifest for` -> plugin.toml has [[registrations]]",
-    ),
-    (
         "A",
         "no struct/enum outside contracts/protocol and contracts/sdk reuses a name those crates declare pub",
     ),
-];
-
-const PLUGIN_IMPLS: [&str; 4] = [
-    "impl FunctionPlugin for",
-    "impl PluginManifest for",
-    "impl sdk::FunctionPlugin for",
-    "impl sdk::PluginManifest for",
 ];
 
 /// One line per rule: `<id> <text>`.
@@ -123,11 +112,6 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     let crates = load(&root)?;
     let members: Vec<Member> = crates.iter().map(|(m, _)| m.clone()).collect();
     let mut found = violations(&members);
-    for (m, dir) in &crates {
-        if m.class.is_package() {
-            found.extend(plugin_violations(&m.name, dir)?);
-        }
-    }
     found.extend(redefinition_violations(&crates)?);
     if found.is_empty() {
         println!("architecture ok");
@@ -194,28 +178,6 @@ fn classify(root: &Path, manifest: &Path) -> Class {
         ["crates", "frontends", _] => Class::Frontend,
         ["xtask"] => Class::Tool,
         _ => Class::Unclassified,
-    }
-}
-
-/// C4: a plugin package must declare its registrations in plugin.toml.
-fn plugin_violations(name: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
-    let lib = dir.join("src/lib.rs");
-    if !lib.is_file() {
-        return Ok(Vec::new());
-    }
-    let src = std::fs::read_to_string(&lib).with_context(|| format!("reading {}", lib.display()))?;
-    if !PLUGIN_IMPLS.iter().any(|p| src.contains(*p)) {
-        return Ok(Vec::new());
-    }
-    let manifest = dir.join("plugin.toml");
-    if !manifest.is_file() {
-        return Ok(vec![format!("C4 {name}: has a plugin but no plugin.toml")]);
-    }
-    let text = std::fs::read_to_string(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
-    if text.contains("[[registrations]]") {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![format!("C4 {name}: plugin.toml has no [[registrations]]")])
     }
 }
 
@@ -359,6 +321,12 @@ mod tests {
         let g = with_deps("scope", &["protocol", "sdk", "runtime"]);
         assert!(flagged(&g, "C1"));
         assert!(!flagged(&g, "C"));
+    }
+
+    #[test]
+    fn runtime_to_support_is_allowed() {
+        let g = with_deps("runtime", &["protocol", "sdk", "tool-schema"]);
+        assert!(!flagged(&g, "K"));
     }
 
     #[test]

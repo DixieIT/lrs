@@ -37,9 +37,8 @@ Hard rules:
 - A package may never import a sibling package. If it needs file access it
   uses the `FsPort` handed to it through `ToolContext`.
 - Registrations are effects: `ctx.effect()` / `ctx.on()`. `apply()` returns a
-  `Disposer`. Every bare plugin is declared in its resolver manifest.
-- A package is either a `Service` (default export) or a `FunctionPlugin`
-  (`name` / `inject` / `Config` / `apply`). Mixing forms is rejected.
+  `Disposer`. A package is one `FunctionPlugin`: `manifest()` (the single source
+  of what it contributes, injects and configures) and `apply()`.
 - `frontends/*` are the only composition roots.
 - `core/runtime` contains no UI, network or storage code.
 

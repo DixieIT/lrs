@@ -1,8 +1,0 @@
-id = "scope"
-name = "scope"
-version = "0.1.0"
-form = "function"
-
-[[registrations]]
-kind = "service"
-name = "scope"

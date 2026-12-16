@@ -543,7 +543,7 @@ fn validation_comes_after_the_permission_decision() {
 fn the_plugin_registers_the_executor_under_the_ptc_key() {
     let plugin = PtcExecutorPlugin::default();
     assert!(matches!(
-        plugin.registrations().as_slice(),
+        plugin.manifest().registrations.as_slice(),
         [RegistrationDecl::Service { name }] if name == sdk::PTC_EXECUTOR
     ));
 }

@@ -13,6 +13,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 async-channel = { workspace = true }
 futures-core = { workspace = true }
+tool-schema = { workspace = true }
 
 [dev-dependencies]
 futures-lite = { workspace = true }

@@ -1,8 +1,0 @@
-id = "tool-permission"
-name = "tool-permission"
-version = "0.1.0"
-form = "function"
-
-[[registrations]]
-kind = "service"
-name = "tool-permission"

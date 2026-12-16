@@ -9,8 +9,7 @@ use protocol::{Event, Role, SessionMessage, ToolCallId};
 use futures_lite::StreamExt;
 use sdk::{
     AgentRunner, BoxFuture, Chunk, Config, Contribution, Ctx, Disposer, Error, EventSink,
-    FunctionPlugin, PluginForm, PluginManifest, RegistrationDecl, ResolverManifest,
-    Result, ToolOutput, TurnContext,
+    FunctionPlugin, RegistrationDecl, ResolverManifest, Result, ToolOutput, TurnContext,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -755,19 +754,6 @@ fn error_code(error: &Error) -> &'static str {
     }
 }
 
-impl PluginManifest for ReactLoopAgent {
-    fn manifest() -> ResolverManifest {
-        ResolverManifest {
-            id: sdk::REACT_RUNNER.into(),
-            name: "runner-react".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
-            registrations: vec![RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() }],
-            config_schema: None,
-        }
-    }
-}
-
 /// Registration adapter: contributes the runner service as an effect.
 pub struct ReactLoopPlugin {
     agent: ReactLoopAgent,
@@ -778,8 +764,16 @@ impl ReactLoopPlugin {
 }
 
 impl FunctionPlugin for ReactLoopPlugin {
-    fn name(&self) -> &str { "runner-react" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { ReactLoopAgent::manifest().registrations }
+    fn manifest(&self) -> ResolverManifest {
+        ResolverManifest {
+            id: "runner-react".into(),
+            name: "runner-react".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            registrations: vec![RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() }],
+            config_schema: None,
+            inject: vec![],
+        }
+    }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let h = ctx.effect(Contribution::Runner {
             runner: Box::new(ReactLoopAgent::new(self.agent.id().to_string(), 0)),
@@ -1422,7 +1416,7 @@ mod tests {
 
         let plugin = ReactLoopPlugin::new(ReactLoopAgent::new("s1", 0));
         assert!(matches!(
-            plugin.registrations().first(),
+            plugin.manifest().registrations.first(),
             Some(RegistrationDecl::Runner { name }) if name == "react"
         ));
         let mut ctx = CaptureCtx::default();

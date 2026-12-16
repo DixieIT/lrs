@@ -31,9 +31,14 @@ crates/
    folder). `support/*` depends on no workspace crate. `lrs` is the composition
    root: the only crate that may depend on packages. A test that needs two
    packages together belongs in `lrs`.
-4. A package that exports a plugin must have a `plugin.toml` with a
-   `[[registrations]]` entry for every contribution it emits. The runtime
-   validates each `ctx.effect()` against the manifest of **that plugin**.
+4. A plugin's `manifest()` in code is the single source: its registrations,
+   `inject` (service keys it reads with `ctx.get`) and `config_schema`. The
+   runtime validates each `ctx.effect()` against the manifest of **that
+   plugin**. Lifecycle: an instance is Pending until its injections are
+   available, Active once applied, Failed on bad config or apply error. Losing
+   or replacing an injected service disposes and re-applies its dependents.
+   `Runtime::fork` / `dispose` make more instances of one plugin, each with its
+   own config and `Disposer`.
 5. Registrations are RAII effects: `ctx.effect()` returns a `RegistrationHandle`
    whose drop undoes the contribution. Keep the handle in a `Disposer`.
 6. Service names come from `sdk::service_keys` constants, never inline strings.

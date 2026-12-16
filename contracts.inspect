@@ -17,7 +17,7 @@
 
 E1  protocol -> (no workspace crate)
 E2  sdk -> protocol only
-K   runtime -> protocol, sdk only
+K   runtime -> protocol, sdk, support only
 C1  package -> not runtime, not frontend
 C2  package -> not another package
 C   package -> protocol, sdk, support only
@@ -25,7 +25,6 @@ S1  support -> (no workspace crate)
 F   frontend -> not tool
 X   xtask -> (no workspace crate); nothing -> xtask
 N   nothing -> frontend
-C4  package src/lib.rs has `impl FunctionPlugin for` or `impl PluginManifest for` -> plugin.toml has [[registrations]]
 A   no struct/enum outside contracts/protocol and contracts/sdk reuses a name those crates declare pub
 
 // ===== crate protocol (crates/contracts/protocol/src) =====
@@ -226,9 +225,8 @@ pub use error::Error;
 pub use gateway::{Chunk, ChunkStream, ModelGateway, ModelInfo, ProviderInfo};
 pub use mcp::McpProvider;
 pub use plugin::{
-    Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, InjectCtx,
-    PluginForm, PluginManifest, RegistrationDecl, RegistrationHandle, ResolverManifest,
-    Service,
+    Config, Contribution, Ctx, Disposer, EffectStore, FunctionPlugin, RegistrationDecl,
+    RegistrationHandle, ResolverManifest,
 };
 pub use runner::{AgentRunner, TurnContext, TurnControl};
 pub use session::SessionStore;
@@ -441,18 +439,9 @@ pub struct ResolverManifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    pub form: PluginForm,
     pub registrations: Vec<RegistrationDecl>,
     pub config_schema: Option<Value>,
-}
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginForm {
-    Service,
-    Function,
-}
-pub trait PluginManifest {
-    fn manifest() -> ResolverManifest;
+    pub inject: Vec<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config(pub Value);
@@ -506,21 +495,8 @@ pub trait Ctx: Send + Sync {
     ) -> Result<RegistrationHandle>;
     fn get(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>>;
 }
-#[derive(Default)]
-pub struct InjectCtx<'a> {}
-impl<'a> InjectCtx<'a> {
-    pub fn inject(&mut self, name: &'a str) -> Arc<dyn Any + Send + Sync> {}
-    pub fn declare(&mut self, name: &'a str, value: Value) {}
-    pub fn injections(&self) -> &[&'a str] {}
-}
-pub trait Service: PluginManifest + Send + Sync {
-    fn build(config: &Config, ctx: &InjectCtx) -> Result<Self>
-    where
-        Self: Sized;
-}
 pub trait FunctionPlugin: Send + Sync {
-    fn name(&self) -> &str;
-    fn registrations(&self) -> Vec<RegistrationDecl> {}
+    fn manifest(&self) -> ResolverManifest;
     fn apply(&self, config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer>;
 }
 
@@ -664,6 +640,7 @@ pub trait Tool: Send + Sync {
 pub use command_bus::CommandBus;
 pub use context::{ContextCommand, CONTEXT_COMMAND};
 pub use job_manager::{JobHandle, JobManager, RunStream, TurnPreview};
+pub use lifecycle::{InstanceId, InstanceState, InstanceStatus};
 pub use registry::{LoaderCtx, Registry};
 pub use widget_bus::WidgetBus;
 pub struct Runtime {
@@ -683,14 +660,22 @@ impl Runtime {
         widgets: Arc<WidgetBus>,
     ) -> Self {}
     pub fn plugin_manifests(&self) -> Vec<ResolverManifest> {}
-    pub fn reload(&mut self, config: &Config) -> Result<()> {}
+    pub fn fork(&mut self, plugin_id: &str, config: Config) -> Result<InstanceId> {}
+    pub fn dispose(&mut self, id: &InstanceId) -> Result<()> {}
+    pub fn reload(&mut self, config: &Config) {}
+    pub fn instances(&self) -> Vec<InstanceStatus> {}
+    pub fn cycles(&self) -> Vec<Vec<InstanceId>> {}
 }
 #[derive(Default)]
 pub struct RuntimeBuilder {}
 impl RuntimeBuilder {
     pub fn new() -> Self {}
-    pub fn with_plugin(mut self, plugin: Box<dyn FunctionPlugin>) -> Self {}
-    pub fn with_service<M: PluginManifest>(mut self) -> Self {}
+    pub fn with_plugin(self, plugin: Arc<dyn FunctionPlugin>) -> Self {}
+    pub fn with_plugin_config(
+        mut self,
+        plugin: Arc<dyn FunctionPlugin>,
+        config: Config,
+    ) -> Self {}
     pub fn with_sessions(mut self, sessions: Arc<dyn SessionStore>) -> Self {}
     pub fn with_secret_vault(mut self, vault: Arc<dyn SecretVault>) -> Self {}
     pub fn with_config_store(mut self, config: Arc<dyn ConfigStore>) -> Self {}
@@ -781,6 +766,37 @@ impl JobManager {
     ) -> Result<(JobHandle, RunStream)> {}
 }
 
+// --- lifecycle.rs
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstanceId();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceState {
+    Active,
+    Pending { missing: Vec<String> },
+    Failed { error: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceStatus {
+    pub id: InstanceId,
+    pub plugin_id: String,
+    pub state: InstanceState,
+}
+impl Lifecycle {
+    pub fn new(registry: Arc<Registry>) -> Self {}
+    pub fn add(
+        &mut self,
+        plugin: Arc<dyn FunctionPlugin>,
+        config: Config,
+    ) -> InstanceId {}
+    pub fn fork(&mut self, plugin_id: &str, config: Config) -> Result<InstanceId> {}
+    pub fn remove(&mut self, id: InstanceId) -> Result<()> {}
+    pub fn reset(&mut self, config: &Config) {}
+    pub fn reconcile(&mut self) {}
+    pub fn statuses(&self) -> Vec<InstanceStatus> {}
+    pub fn cycles(&self) -> Vec<Vec<InstanceId>> {}
+}
+
 // --- registry.rs
 
 #[derive(Default)]
@@ -789,6 +805,8 @@ impl Registry {
     pub fn declare(&self, manifest: ResolverManifest) {}
     pub fn provide(&self, name: impl Into<String>, value: Arc<dyn Any + Send + Sync>) {}
     pub fn dependency(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {}
+    pub fn lookup(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {}
+    pub fn generation(&self, name: &str) -> u64 {}
     pub fn set_vault(&self, vault: Arc<dyn sdk::SecretVault>) {}
     pub fn set_config(&self, config: Arc<dyn sdk::ConfigStore>) {}
     pub fn manifests(&self) -> Vec<ResolverManifest> {}

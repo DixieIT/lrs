@@ -7,7 +7,7 @@
 use protocol::{CommandResult, CommandSpec, SessionMessage, ToolCallId};
 use sdk::{
     BoxFuture, Chunk, ChunkStream, Config, ConfigStore, Contribution, Ctx, Disposer, Error,
-    FunctionPlugin, ModelGateway, ModelInfo, PluginForm, PluginManifest, ProviderInfo,
+    FunctionPlugin, ModelGateway, ModelInfo, ProviderInfo,
     RegistrationDecl, ResolverManifest, Result, SecretVault, SlashCommandHandler,
 };
 use serde::Deserialize;
@@ -771,28 +771,23 @@ impl SlashCommandHandler for ConnectCommand {
     }
 }
 
-impl PluginManifest for Gateway {
-    fn manifest() -> ResolverManifest {
+pub struct GatewayPlugin;
+
+impl FunctionPlugin for GatewayPlugin {
+    fn manifest(&self) -> ResolverManifest {
         ResolverManifest {
             id: "gateway".into(),
             name: "gateway".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
             registrations: vec![
                 RegistrationDecl::Gateway { name: "gateway".into() },
                 RegistrationDecl::Command { name: "model".into() },
                 RegistrationDecl::Command { name: "connect".into() },
             ],
             config_schema: None,
+            inject: vec![sdk::SECRET_VAULT.into(), sdk::CONFIG_STORE.into()],
         }
     }
-}
-
-pub struct GatewayPlugin;
-
-impl FunctionPlugin for GatewayPlugin {
-    fn name(&self) -> &str { "gateway" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { Gateway::manifest().registrations }
 
     fn apply(&self, _config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let vault = ctx.get(sdk::SECRET_VAULT)

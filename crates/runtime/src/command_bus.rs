@@ -87,7 +87,7 @@ mod tests {
     use super::*;
     use crate::LoaderCtx;
     use futures_lite::future::block_on;
-    use sdk::{BoxFuture, Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl, ResolverManifest, PluginForm};
+    use sdk::{BoxFuture, Config, Contribution, Ctx, Disposer, FunctionPlugin, RegistrationDecl, ResolverManifest};
     use serde_json::json;
 
     struct EchoCommand;
@@ -111,9 +111,12 @@ mod tests {
 
     struct TestPlugin;
     impl FunctionPlugin for TestPlugin {
-        fn name(&self) -> &str { "test" }
-        fn registrations(&self) -> Vec<RegistrationDecl> {
-            vec![RegistrationDecl::Command { name: "echo".into() }]
+        fn manifest(&self) -> ResolverManifest {
+            ResolverManifest {
+                id: "test".into(), name: "test".into(), version: "0".into(),
+                registrations: vec![RegistrationDecl::Command { name: "echo".into() }],
+                config_schema: None, inject: vec![],
+            }
         }
         fn apply(&self, _config: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
             let handle = ctx.effect(Contribution::Command {
@@ -127,11 +130,7 @@ mod tests {
 
     fn bus() -> CommandBus {
         let registry = Arc::new(Registry::default());
-        registry.declare(ResolverManifest {
-            id: "test".into(), name: "test".into(), version: "0".into(),
-            form: PluginForm::Function, registrations: TestPlugin.registrations(),
-            config_schema: None,
-        });
+        registry.declare(TestPlugin.manifest());
         let mut ctx = LoaderCtx::new("test", registry.clone());
         let disposer = TestPlugin.apply(&Config::default(), &mut ctx).unwrap();
         std::mem::forget(disposer); // keep registrations alive for the test

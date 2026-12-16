@@ -6,8 +6,8 @@
 //! is the port's decision, not the tool's.
 
 use sdk::{
-    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm, PluginManifest,
-    RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolOutput,
+    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, RegistrationDecl,
+    ResolverManifest, Result, Tool, ToolContext, ToolOutput,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -262,24 +262,19 @@ fn display(args: &Value) -> &str {
 
 pub struct ToolsPlugin;
 
-impl PluginManifest for ToolsPlugin {
-    fn manifest() -> ResolverManifest {
+impl FunctionPlugin for ToolsPlugin {
+    fn manifest(&self) -> ResolverManifest {
         ResolverManifest {
             id: "tools".into(),
             name: "tools".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
             registrations: [READ_FILE, WRITE_FILE, EDIT_FILE].iter()
                 .map(|name| RegistrationDecl::Tool { name: (*name).into() })
                 .collect(),
             config_schema: None,
+            inject: vec![],
         }
     }
-}
-
-impl FunctionPlugin for ToolsPlugin {
-    fn name(&self) -> &str { "tools" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { Self::manifest().registrations }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let mut d = Disposer::default();
         let tools: [Box<dyn Tool>; 3] = [Box::new(ReadFile), Box::new(WriteFile), Box::new(EditFile)];
@@ -491,7 +486,7 @@ mod tests {
 
     #[test]
     fn the_manifest_declares_every_tool_the_plugin_registers() {
-        let registrations = ToolsPlugin.registrations();
+        let registrations = ToolsPlugin.manifest().registrations;
         let total = registrations.len();
         let names: Vec<String> = registrations.into_iter()
             .filter_map(|r| if let RegistrationDecl::Tool { name } = r { Some(name) } else { None })

@@ -3,6 +3,7 @@
 mod command_bus;
 mod context;
 mod job_manager;
+mod lifecycle;
 mod locks;
 mod registry;
 mod widget_bus;
@@ -10,10 +11,12 @@ mod widget_bus;
 pub use command_bus::CommandBus;
 pub use context::{ContextCommand, CONTEXT_COMMAND};
 pub use job_manager::{JobHandle, JobManager, RunStream, TurnPreview};
+pub use lifecycle::{InstanceId, InstanceState, InstanceStatus};
 pub use registry::{LoaderCtx, Registry};
 pub use widget_bus::WidgetBus;
 
-use sdk::{Config, ConfigStore, Disposer, FsPort, FunctionPlugin, PluginForm, PluginManifest, ResolverManifest, Result, SecretVault, SessionStore};
+use lifecycle::Lifecycle;
+use sdk::{Config, ConfigStore, FsPort, FunctionPlugin, ResolverManifest, Result, SecretVault, SessionStore};
 use std::sync::Arc;
 
 pub struct Runtime {
@@ -22,9 +25,7 @@ pub struct Runtime {
     pub jobs: Arc<JobManager>,
     pub commands: Arc<CommandBus>,
     pub widgets: Arc<WidgetBus>,
-    /// Unwound in reverse on `/reload` and on shutdown.
-    disposers: Vec<Disposer>,
-    plugins: Vec<Box<dyn FunctionPlugin>>,
+    lifecycle: Lifecycle,
 }
 
 impl Runtime {
@@ -42,29 +43,47 @@ impl Runtime {
         commands: Arc<CommandBus>,
         widgets: Arc<WidgetBus>,
     ) -> Self {
-        Self { registry, sessions, jobs, commands, widgets, disposers: vec![], plugins: vec![] }
+        let lifecycle = Lifecycle::new(registry.clone());
+        Self { registry, sessions, jobs, commands, widgets, lifecycle }
     }
 
     pub fn plugin_manifests(&self) -> Vec<ResolverManifest> {
         self.registry.manifests()
     }
 
-    /// Drop every disposer, then re-apply all function plugins with new config.
-    pub fn reload(&mut self, config: &Config) -> Result<()> {
-        self.disposers.clear();
-        for plugin in &self.plugins {
-            let mut ctx = LoaderCtx::new(plugin.name(), self.registry.clone());
-            let d = plugin.apply(config, &mut ctx)?;
-            self.disposers.push(d);
-        }
+    /// Apply another instance of a registered plugin, with its own config.
+    pub fn fork(&mut self, plugin_id: &str, config: Config) -> Result<InstanceId> {
+        let id = self.lifecycle.fork(plugin_id, config)?;
+        self.lifecycle.reconcile();
+        Ok(id)
+    }
+
+    /// Undo an instance's registrations; instances that depended on them go Pending.
+    pub fn dispose(&mut self, id: &InstanceId) -> Result<()> {
+        self.lifecycle.remove(*id)?;
+        self.lifecycle.reconcile();
         Ok(())
+    }
+
+    /// Dispose every instance, then re-apply all of them with `config`, in
+    /// dependency order. Every instance takes `config`; forks lose their own.
+    pub fn reload(&mut self, config: &Config) {
+        self.lifecycle.reset(config);
+    }
+
+    pub fn instances(&self) -> Vec<InstanceStatus> {
+        self.lifecycle.statuses()
+    }
+
+    /// Instances that wait on each other, one group per cycle.
+    pub fn cycles(&self) -> Vec<Vec<InstanceId>> {
+        self.lifecycle.cycles()
     }
 }
 
 #[derive(Default)]
 pub struct RuntimeBuilder {
-    plugins: Vec<Box<dyn FunctionPlugin>>,
-    service_manifests: Vec<ResolverManifest>,
+    plugins: Vec<(Arc<dyn FunctionPlugin>, Config)>,
     sessions: Option<Arc<dyn SessionStore>>,
     dependencies: Vec<(String, Arc<dyn std::any::Any + Send + Sync>)>,
     vault: Option<Arc<dyn SecretVault>>,
@@ -78,15 +97,14 @@ impl RuntimeBuilder {
         Self::default()
     }
 
-    /// Form 2 — function plugin: named exports only, no default service type.
-    pub fn with_plugin(mut self, plugin: Box<dyn FunctionPlugin>) -> Self {
-        self.plugins.push(plugin);
-        self
+    /// A plugin instance with the default (empty) config.
+    pub fn with_plugin(self, plugin: Arc<dyn FunctionPlugin>) -> Self {
+        self.with_plugin_config(plugin, Config::default())
     }
 
-    /// Form 1 — service package: a single default-exported service class.
-    pub fn with_service<M: PluginManifest>(mut self) -> Self {
-        self.service_manifests.push(M::manifest());
+    /// A plugin instance with its own config. Repeat it for several instances.
+    pub fn with_plugin_config(mut self, plugin: Arc<dyn FunctionPlugin>, config: Config) -> Self {
+        self.plugins.push((plugin, config));
         self
     }
 
@@ -132,23 +150,10 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Plugin instances are reconciled once here: providers activate first,
+    /// and plugins whose config or injections fail are reported, not fatal.
     pub fn build(mut self) -> Result<Runtime> {
         let registry = Arc::new(Registry::default());
-        for manifest in self.service_manifests {
-            registry.declare(manifest);
-        }
-        // Function plugins must appear in the resolver manifest to be loaded.
-        for plugin in &self.plugins {
-            registry.declare(ResolverManifest {
-                id: plugin.name().to_string(),
-                name: plugin.name().to_string(),
-                version: "0.1.0".into(),
-                form: PluginForm::Function,
-                registrations: plugin.registrations(),
-                config_schema: None,
-            });
-        }
-
         for (name, value) in self.dependencies {
             registry.provide(name, value);
         }
@@ -167,25 +172,16 @@ impl RuntimeBuilder {
             CommandBus::new(registry.clone()).with_builtin(Arc::new(ContextCommand::new(jobs.clone()))),
         );
 
-        let mut disposers = Vec::new();
-        for plugin in &self.plugins {
-            let mut ctx = LoaderCtx::new(plugin.name(), registry.clone());
-            let d = plugin.apply(&Config::default(), &mut ctx)?;
-            disposers.push(d);
+        let mut lifecycle = Lifecycle::new(registry.clone());
+        for (plugin, config) in std::mem::take(&mut self.plugins) {
+            lifecycle.add(plugin, config);
         }
+        lifecycle.reconcile();
         if let Some(key) = self.executor.take() {
             jobs.select_executor(&key)?;
         }
 
-        Ok(Runtime {
-            registry,
-            sessions,
-            jobs,
-            commands,
-            widgets,
-            disposers,
-            plugins: std::mem::take(&mut self.plugins),
-        })
+        Ok(Runtime { registry, sessions, jobs, commands, widgets, lifecycle })
     }
 }
 

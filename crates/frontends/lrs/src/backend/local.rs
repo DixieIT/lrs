@@ -96,21 +96,21 @@ impl LocalBackend {
         let sessions: Arc<dyn SessionStore> = durable.clone();
         let runtime = RuntimeBuilder::new()
             .with_sessions(sessions.clone())
-            .with_plugin(Box::new(session::SessionRecallPlugin::new(durable)))
+            .with_plugin(Arc::new(session::SessionRecallPlugin::new(durable)))
             .with_secret_vault(vault)
             .with_config_store(config)
             .with_fs(Arc::new(fs))
-            .with_plugin(Box::new(gateway::GatewayPlugin))
-            .with_plugin(Box::new(runner_react::ReactLoopPlugin::new(
+            .with_plugin(Arc::new(gateway::GatewayPlugin))
+            .with_plugin(Arc::new(runner_react::ReactLoopPlugin::new(
                 runner_react::ReactLoopAgent::new(sdk::REACT_RUNNER, 0),
             )))
-            .with_plugin(Box::new(tool_permission::PermissionPlugin::default()))
-            .with_plugin(Box::new(tool_executor_native::NativeExecutorPlugin::default()))
-            .with_plugin(Box::new(tool_executor_ptc::PtcExecutorPlugin::default()))
-            .with_plugin(Box::new(tools::ToolsPlugin))
-            .with_plugin(Box::new(tool_shell::ToolShellPlugin::default()))
-            .with_plugin(Box::new(system_prompt::SystemPromptPlugin))
-            .with_plugin(Box::new(agent_tool_presentation::AgentToolPresentationPlugin::default()))
+            .with_plugin(Arc::new(tool_permission::PermissionPlugin::default()))
+            .with_plugin(Arc::new(tool_executor_native::NativeExecutorPlugin::default()))
+            .with_plugin(Arc::new(tool_executor_ptc::PtcExecutorPlugin::default()))
+            .with_plugin(Arc::new(tools::ToolsPlugin))
+            .with_plugin(Arc::new(tool_shell::ToolShellPlugin::default()))
+            .with_plugin(Arc::new(system_prompt::SystemPromptPlugin))
+            .with_plugin(Arc::new(agent_tool_presentation::AgentToolPresentationPlugin::default()))
             .with_executor(executor)
             .build()
             .context("building in-process runtime")?;
@@ -311,13 +311,10 @@ mod tests {
     }
     /// Apply a package the way `RuntimeBuilder` does: declare, then apply.
     fn apply(registry: &Arc<runtime::Registry>, plugin: &dyn FunctionPlugin) {
-        registry.declare(sdk::ResolverManifest {
-            id: plugin.name().into(), name: plugin.name().into(), version: "0".into(),
-            form: sdk::PluginForm::Function,
-            registrations: plugin.registrations(),
-            config_schema: None,
-        });
-        let mut ctx = runtime::LoaderCtx::new(plugin.name(), registry.clone());
+        let manifest = plugin.manifest();
+        let id = manifest.id.clone();
+        registry.declare(manifest);
+        let mut ctx = runtime::LoaderCtx::new(id, registry.clone());
         std::mem::forget(plugin.apply(&sdk::Config::default(), &mut ctx).unwrap());
     }
 
@@ -344,12 +341,12 @@ mod tests {
         let registry = Arc::new(runtime::Registry::default());
         registry.declare(sdk::ResolverManifest {
             id: "test".into(), name: "test".into(), version: "0".into(),
-            form: sdk::PluginForm::Function,
             registrations: vec![
                 sdk::RegistrationDecl::Gateway { name: "gateway".into() },
                 sdk::RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() },
             ],
             config_schema: None,
+            inject: vec![],
         });
         let mut ctx = runtime::LoaderCtx::new("test", registry.clone());
         let mut d = sdk::Disposer::default();
@@ -538,12 +535,12 @@ mod tests {
         let registry = Arc::new(runtime::Registry::default());
         registry.declare(sdk::ResolverManifest {
             id: "test".into(), name: "test".into(), version: "0".into(),
-            form: sdk::PluginForm::Function,
             registrations: vec![
                 sdk::RegistrationDecl::Gateway { name: "gateway".into() },
                 sdk::RegistrationDecl::Runner { name: sdk::REACT_RUNNER.into() },
             ],
             config_schema: None,
+            inject: vec![],
         });
         let mut ctx = runtime::LoaderCtx::new("test", registry.clone());
         let mut d = sdk::Disposer::default();

@@ -1,7 +1,7 @@
 //! Default-model resolution for an agent turn.
 use sdk::{
     Config, Contribution, Ctx, DefaultModel as DefaultModelPort, Disposer, Error,
-    FunctionPlugin, PluginForm, PluginManifest, RegistrationDecl, ResolverManifest, Result, Scope,
+    FunctionPlugin, RegistrationDecl, ResolverManifest, Result, Scope,
 };
 
 pub struct AgentDefaultModel;
@@ -15,23 +15,18 @@ impl DefaultModelPort for AgentDefaultModel {
     }
 }
 
-impl PluginManifest for AgentDefaultModel {
-    fn manifest() -> ResolverManifest {
+pub struct AgentDefaultModelPlugin;
+impl FunctionPlugin for AgentDefaultModelPlugin {
+    fn manifest(&self) -> ResolverManifest {
         ResolverManifest {
             id: "agent-default-model".into(),
             name: "agent-default-model".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
             registrations: vec![RegistrationDecl::Service { name: "agent-default-model".into() }],
             config_schema: None,
+            inject: vec![],
         }
     }
-}
-
-pub struct AgentDefaultModelPlugin;
-impl FunctionPlugin for AgentDefaultModelPlugin {
-    fn name(&self) -> &str { "agent-default-model" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { AgentDefaultModel::manifest().registrations }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let h = ctx.effect(Contribution::Service {
             name: "agent-default-model".into(),

@@ -13,8 +13,8 @@ pub use shell::Shell;
 
 use process::Finished;
 use sdk::{
-    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, PluginForm,
-    PluginManifest, RegistrationDecl, ResolverManifest, Result, Tool, ToolContext, ToolOutput,
+    BoxFuture, Config, Contribution, Ctx, Disposer, Error, FunctionPlugin, RegistrationDecl,
+    ResolverManifest, Result, Tool, ToolContext, ToolOutput,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -164,19 +164,6 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
-impl PluginManifest for Bash {
-    fn manifest() -> ResolverManifest {
-        ResolverManifest {
-            id: "tool-shell".into(),
-            name: "tool-shell".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            form: PluginForm::Function,
-            registrations: vec![RegistrationDecl::Tool { name: BASH.into() }],
-            config_schema: None,
-        }
-    }
-}
-
 /// Registers `bash` with the shell detected when the plugin is built.
 pub struct ToolShellPlugin {
     shell: Shell,
@@ -193,8 +180,16 @@ impl ToolShellPlugin {
 }
 
 impl FunctionPlugin for ToolShellPlugin {
-    fn name(&self) -> &str { "tool-shell" }
-    fn registrations(&self) -> Vec<RegistrationDecl> { Bash::manifest().registrations }
+    fn manifest(&self) -> ResolverManifest {
+        ResolverManifest {
+            id: "tool-shell".into(),
+            name: "tool-shell".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            registrations: vec![RegistrationDecl::Tool { name: BASH.into() }],
+            config_schema: None,
+            inject: vec![],
+        }
+    }
     fn apply(&self, _c: &Config, ctx: &mut dyn Ctx) -> Result<Disposer> {
         let mut d = Disposer::default();
         d.push(ctx.effect(Contribution::Tool { tool: Box::new(Bash::new(self.shell.clone())) })?);
