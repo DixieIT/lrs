@@ -895,7 +895,7 @@ mod tests {
         fn id(&self) -> &str { "scripted" }
         fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
         fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-        fn connect<'a>(&'a self, _p: &'a str, _k: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+        fn connect<'a>(&'a self, _p: &'a str, _k: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test-model".into()) }
         fn stream<'a>(&'a self, _model: &'a str, messages: &'a [SessionMessage], tools: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
             Box::pin(async move {
@@ -996,7 +996,7 @@ mod tests {
             fn id(&self) -> &str { "late-steer" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
             fn stream<'a>(&'a self, _: &'a str, messages: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1040,7 +1040,7 @@ mod tests {
             fn id(&self) -> &str { "counting" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
             fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1095,7 +1095,7 @@ mod tests {
             fn id(&self) -> &str { "silent" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
             fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1121,7 +1121,7 @@ mod tests {
         fn id(&self) -> &str { "calls" }
         fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
         fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test-model".into()) }
         fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
             Box::pin(async move {
@@ -1170,7 +1170,7 @@ mod tests {
         fn id(&self) -> &str { "failing" }
         fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
         fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test-model".into()) }
         fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
             Box::pin(async move {
@@ -1248,7 +1248,7 @@ mod tests {
             fn id(&self) -> &str { "idle" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
             fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1286,7 +1286,7 @@ mod tests {
             fn id(&self) -> &str { "window" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("test-model".into()) }
             fn context_limit(&self, model: &str) -> u64 { if model == "test-model" { 8_192 } else { 0 } }
             fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
@@ -1438,7 +1438,7 @@ mod tests {
             fn id(&self) -> &str { "plain" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
             fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1471,7 +1471,7 @@ mod tests {
             fn id(&self) -> &str { "rec" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
             fn stream<'a>(&'a self, _: &'a str, msgs: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1510,7 +1510,7 @@ mod tests {
             fn id(&self) -> &str { "fail" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
             fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {
@@ -1543,7 +1543,7 @@ mod tests {
             fn id(&self) -> &str { "rec" }
             fn providers(&self) -> BoxFuture<'_, Result<Vec<sdk::ProviderInfo>>> { Box::pin(async move { Ok(vec![]) }) }
             fn models(&self) -> BoxFuture<'_, Result<Vec<sdk::ModelInfo>>> { Box::pin(async move { Ok(vec![]) }) }
-            fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
+            fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(async move { Ok(()) }) }
             fn default_model(&self) -> Option<String> { Some("m".into()) }
             fn stream<'a>(&'a self, _: &'a str, msgs: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
                 Box::pin(async move {

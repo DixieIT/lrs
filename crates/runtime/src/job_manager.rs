@@ -534,7 +534,7 @@ mod tests {
         fn id(&self) -> &str { "g" }
         fn providers(&self) -> BoxFuture<'_, Result<Vec<ProviderInfo>>> { Box::pin(ready(Ok(vec![]))) }
         fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>>> { Box::pin(ready(Ok(vec![]))) }
-        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> { Box::pin(ready(Ok(()))) }
+        fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, Result<()>> { Box::pin(ready(Ok(()))) }
         fn default_model(&self) -> Option<String> { Some("m".into()) }
         fn stream<'a>(&'a self, _: &'a str, _: &'a [SessionMessage], _: &'a [Value]) -> BoxFuture<'a, Result<ChunkStream>> {
             let chunks: Vec<Result<Chunk>> = vec![

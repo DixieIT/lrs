@@ -205,7 +205,7 @@ impl Backend for LocalBackend {
         Ok(ModelSet { model: ref_.into(), missing_key_env: None, context_limit: 0 })
     }
 
-    fn connect(&self, provider: &str, key: &str) -> Result<()> {
+    fn connect(&self, provider: &str, key: Option<&str>) -> Result<()> {
         let gw = self.gateway()?;
         block_on(gw.connect(provider, key)).map_err(|e| anyhow!(e.to_string()))
     }
@@ -306,7 +306,7 @@ mod tests {
                 Ok(vec![ModelInfo { id: "test/model".into(), provider: "test".into(), context_limit: 0 }])
             })
         }
-        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, sdk::Result<()>> { Box::pin(async { Ok(()) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, sdk::Result<()>> { Box::pin(async { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test/model".into()) }
         fn stream<'a>(&'a self, _: &'a str, _: &'a [protocol::SessionMessage], _: &'a [serde_json::Value]) -> BoxFuture<'a, sdk::Result<ChunkStream>> {
             Box::pin(async {
@@ -510,7 +510,7 @@ mod tests {
         fn id(&self) -> &str { "gateway" }
         fn providers(&self) -> BoxFuture<'_, sdk::Result<Vec<ProviderInfo>>> { Box::pin(async { Ok(vec![]) }) }
         fn models(&self) -> BoxFuture<'_, sdk::Result<Vec<ModelInfo>>> { Box::pin(async { Ok(vec![]) }) }
-        fn connect<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, sdk::Result<()>> { Box::pin(async { Ok(()) }) }
+        fn connect<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> BoxFuture<'a, sdk::Result<()>> { Box::pin(async { Ok(()) }) }
         fn default_model(&self) -> Option<String> { Some("test/model".into()) }
         fn stream<'a>(&'a self, _: &'a str, messages: &'a [protocol::SessionMessage], _: &'a [serde_json::Value]) -> BoxFuture<'a, sdk::Result<ChunkStream>> {
             Box::pin(async move {

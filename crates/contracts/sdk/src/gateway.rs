@@ -53,7 +53,7 @@ pub trait ModelGateway: Send + Sync {
     /// Validate credentials against the provider before storing them. The
     /// gateway is shared (`Arc`), so it keeps credentials behind interior
     /// mutability.
-    fn connect<'a>(&'a self, provider: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn connect<'a>(&'a self, provider: &'a str, key: Option<&'a str>) -> BoxFuture<'a, Result<()>>;
     fn default_model(&self) -> Option<String>;
 
     /// The model's context window in tokens, 0 when the provider does not say.

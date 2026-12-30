@@ -1,9 +1,6 @@
-//! `codex`: a ChatGPT plan as a provider, apart from `openai` and its API key.
-//!
-//! The credentials are the ones `codex login` stored; the wire is the
-//! Responses API. The login file is only ever read. Renewing a token spends the
-//! refresh token the Codex CLI still holds, which would sign the CLI out, so an
-//! expired login is reported and left to `codex login`.
+//! The login file is only ever read. Renewing a token spends the refresh token
+//! the Codex CLI still holds, which would sign the CLI out, so an expired login
+//! is reported and left to `codex login`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,26 +9,19 @@ use sdk::{Error, ModelInfo, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const NAME: &str = "codex";
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-/// Set once `/connect codex` succeeded: a login on this machine is not by
-/// itself permission to spend the plan.
-pub const CONNECTED_KEY: &str = "gateway.codex.connected";
-/// The listing requires a client version and hides the models that ask for a
-/// newer one. This client is not a Codex release, so it claims no upper bound.
-const MODELS_PATH: &str = "/models?client_version=999.0.0";
-/// Seconds of validity a token must have left to be worth sending.
-const EXPIRY_SLACK: u64 = 30;
-/// The backend refuses a request without instructions.
-const DEFAULT_INSTRUCTIONS: &str = "You are a helpful assistant.";
+pub const PLAN_USE_ALLOWED_KEY: &str = "gateway.codex.connected";
+const UNCAPPED_CLIENT_VERSION: &str = "999.0.0";
+const MIN_TOKEN_VALIDITY: Duration = Duration::from_secs(30);
+const MANDATORY_INSTRUCTIONS_FALLBACK: &str = "You are a helpful assistant.";
 
 pub fn models_url(base_url: &str) -> String {
-    format!("{base_url}{MODELS_PATH}")
+    format!("{base_url}/models?client_version={UNCAPPED_CLIENT_VERSION}")
 }
 
-/// `$CODEX_HOME/auth.json`, by default under `~/.codex`.
 pub fn auth_file() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|dir| !dir.is_empty())
@@ -56,9 +46,7 @@ struct Tokens {
     account_id: Option<String>,
 }
 
-/// The headers of a request on the stored login. Blocking: reads the file, on
-/// every request, so a new `codex login` counts at once.
-pub fn login_headers(path: &Path) -> Result<Vec<(String, String)>> {
+pub fn read_login_headers_blocking(path: &Path) -> Result<Vec<(String, String)>> {
     let raw = std::fs::read(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound {
         auth_required("no ChatGPT login found")
     } else {
@@ -70,8 +58,8 @@ pub fn login_headers(path: &Path) -> Result<Vec<(String, String)>> {
         return Err(auth_required("the stored login is not a ChatGPT plan"));
     }
     let tokens = file.tokens.ok_or_else(|| auth_required("no ChatGPT login found"))?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if expiry(&tokens.access_token).is_some_and(|at| now + EXPIRY_SLACK >= at) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    if unverified_expiry(&tokens.access_token).is_some_and(|at| now + MIN_TOKEN_VALIDITY >= at) {
         return Err(auth_required("login expired"));
     }
     let mut headers = vec![
@@ -85,13 +73,11 @@ pub fn login_headers(path: &Path) -> Result<Vec<(String, String)>> {
     Ok(headers)
 }
 
-/// `exp` of a JWT, unverified: it only decides whether the token is worth sending.
-fn expiry(token: &str) -> Option<u64> {
+fn unverified_expiry(token: &str) -> Option<Duration> {
     let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?.trim_end_matches('=')).ok()?;
-    serde_json::from_slice::<Value>(&payload).ok()?["exp"].as_u64()
+    serde_json::from_slice::<Value>(&payload).ok()?["exp"].as_u64().map(Duration::from_secs)
 }
 
-/// The plan's models, without the ones it marks as hidden.
 pub fn models(body: &[u8]) -> Vec<ModelInfo> {
     let Ok(listing) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
     listing["models"].as_array().into_iter().flatten()
@@ -104,9 +90,6 @@ pub fn models(body: &[u8]) -> Vec<ModelInfo> {
         .collect()
 }
 
-/// A Responses request. System messages become `instructions`, tool calls and
-/// their results become items of their own. Nothing is stored on the server:
-/// every request carries the whole conversation.
 pub fn body(model: &str, messages: &[SessionMessage], tools: &[Value]) -> Value {
     let mut instructions = Vec::new();
     let mut input = Vec::new();
@@ -134,7 +117,7 @@ pub fn body(model: &str, messages: &[SessionMessage], tools: &[Value]) -> Value 
     let instructions = instructions.join("\n\n");
     let mut body = json!({
         "model": model,
-        "instructions": if instructions.is_empty() { DEFAULT_INSTRUCTIONS } else { &instructions },
+        "instructions": if instructions.is_empty() { MANDATORY_INSTRUCTIONS_FALLBACK } else { &instructions },
         "input": input,
         "store": false,
         "stream": true,
@@ -157,7 +140,6 @@ pub(crate) mod tests {
     use super::*;
     use protocol::ToolCall;
 
-    /// A login file in its own directory, removed when dropped.
     pub struct Login(PathBuf);
 
     impl Login {
@@ -168,7 +150,6 @@ pub(crate) mod tests {
             Self(dir)
         }
 
-        /// A ChatGPT login whose token expires at `exp`.
         pub fn expiring(name: &str, exp: u64) -> Self {
             let claims = URL_SAFE_NO_PAD.encode(json!({"exp": exp}).to_string());
             Self::new(name, &json!({
@@ -189,13 +170,13 @@ pub(crate) mod tests {
     }
 
     fn refusal(login: &Login) -> String {
-        login_headers(&login.path()).unwrap_err().to_string()
+        read_login_headers_blocking(&login.path()).unwrap_err().to_string()
     }
 
     #[test]
     fn a_valid_login_becomes_the_headers_of_a_request() {
         let login = Login::expiring("valid", u64::MAX);
-        let headers = login_headers(&login.path()).unwrap();
+        let headers = read_login_headers_blocking(&login.path()).unwrap();
         assert!(headers.iter().any(|(n, v)| n == "Authorization" && v.starts_with("Bearer h.")));
         assert!(headers.contains(&("chatgpt-account-id".into(), "acc".into())));
     }
@@ -209,7 +190,7 @@ pub(crate) mod tests {
         assert!(refusal(&Login::new("key", r#"{"auth_mode":"apikey","tokens":null}"#)).contains("not a ChatGPT plan"));
         let broken = refusal(&Login::new("broken", "secret-token"));
         assert!(broken.contains("unreadable login") && !broken.contains("secret"), "{broken}");
-        let missing = login_headers(Path::new("/nonexistent/auth.json")).unwrap_err().to_string();
+        let missing = read_login_headers_blocking(Path::new("/nonexistent/auth.json")).unwrap_err().to_string();
         assert!(missing.contains("no ChatGPT login found"), "{missing}");
     }
 
@@ -243,6 +224,6 @@ pub(crate) mod tests {
         assert_eq!(sent["tools"], json!([{
             "type": "function", "name": "ls", "description": "List.", "parameters": {"type": "object"}, "strict": false,
         }]));
-        assert_eq!(body("m", &[], &[])["instructions"], DEFAULT_INSTRUCTIONS);
+        assert_eq!(body("m", &[], &[])["instructions"], MANDATORY_INSTRUCTIONS_FALLBACK);
     }
 }

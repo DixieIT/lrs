@@ -663,8 +663,7 @@ impl App {
         };
         match &p.api_key_env {
             Some(env) => self.overlay = Some(Overlay::Ask(Ask::connect(&p.name, env, p.connected))),
-            // It signs in with a login made elsewhere: there is nothing to type.
-            None => self.connect(provider, ""),
+            None => self.connect(provider, None),
         }
     }
 
@@ -697,14 +696,14 @@ impl App {
 
     /// Hand the key to the server, which validates it against the provider before
     /// saving. That probe is a remote call, hence the thread.
-    fn connect(&mut self, provider: &str, key: &str) {
-        let what = if key.is_empty() { "checking the login of" } else { "validating key against" };
+    fn connect(&mut self, provider: &str, key: Option<&str>) {
+        let what = if key.is_none() { "checking the login of" } else { "validating key against" };
         self.notice(format!("{what} {provider}…"), Level::Info);
         let client = self.client.clone();
         let tx = self.side_tx.clone();
-        let (provider, key) = (provider.to_string(), key.to_string());
+        let (provider, key) = (provider.to_string(), key.map(str::to_string));
         std::thread::spawn(move || {
-            let error = client.connect(&provider, &key).err().map(|e| e.to_string());
+            let error = client.connect(&provider, key.as_deref()).err().map(|e| e.to_string());
             side::deliver(&tx, Side::Connected { provider, error });
         });
     }
@@ -817,7 +816,7 @@ impl App {
                 }
                 let crate::ui::ask::Kind::ConnectKey { provider, .. } = &a.kind;
                 let provider = provider.clone();
-                self.connect(&provider, a.value());
+                self.connect(&provider, Some(a.value()));
             }
         }
     }
@@ -1253,8 +1252,6 @@ impl App {
                 Side::Connected { provider, error } => match error {
                     Some(e) => {
                         self.notice(format!("{provider}: {e}"), Level::Error);
-                        // Straight back to the prompt, for a provider that has one.
-                        // Without a key to retype, a retry would fail the same way.
                         if self.catalog.providers.iter().any(|p| p.name == provider && p.api_key_env.is_some()) {
                             self.open_connect(&provider);
                         }

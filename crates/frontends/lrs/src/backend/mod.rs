@@ -21,7 +21,7 @@ pub trait Backend: Send + Sync {
     fn models(&self) -> anyhow::Result<ModelList>;
     fn providers(&self) -> anyhow::Result<Vec<Provider>>;
     fn set_model(&self, ref_: &str) -> anyhow::Result<ModelSet>;
-    fn connect(&self, provider: &str, key: &str) -> anyhow::Result<()>;
+    fn connect(&self, provider: &str, key: Option<&str>) -> anyhow::Result<()>;
     fn widgets(&self, session: &SessionId) -> anyhow::Result<Vec<WidgetRow>>;
     fn commands(&self) -> anyhow::Result<Vec<CommandSpec>>;
     /// `session` is `None` for a command run outside any conversation.
@@ -49,7 +49,7 @@ impl Backend for NullBackend {
     fn models(&self) -> anyhow::Result<ModelList> { anyhow::bail!("no backend in tests") }
     fn providers(&self) -> anyhow::Result<Vec<Provider>> { anyhow::bail!("no backend in tests") }
     fn set_model(&self, _: &str) -> anyhow::Result<ModelSet> { anyhow::bail!("no backend in tests") }
-    fn connect(&self, _: &str, _: &str) -> anyhow::Result<()> { anyhow::bail!("no backend in tests") }
+    fn connect(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> { anyhow::bail!("no backend in tests") }
     fn widgets(&self, _: &SessionId) -> anyhow::Result<Vec<WidgetRow>> { Ok(Vec::new()) }
     fn commands(&self) -> anyhow::Result<Vec<CommandSpec>> { Ok(Vec::new()) }
     fn run_command(&self, _: &str, _: &str, _: Option<&SessionId>) -> anyhow::Result<CommandResult> { anyhow::bail!("no backend in tests") }

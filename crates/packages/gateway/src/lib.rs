@@ -48,25 +48,29 @@ const STREAM_IDLE_KEY: &str = "gateway.stream_idle_secs";
 struct Endpoint {
     name: String,
     base_url: String,
-    /// The wire shape of its requests and replies.
     dialect: Dialect,
     auth: Auth,
 }
 
-/// How a provider knows who is asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Auth {
-    /// An API key. A local server works without one; a hosted provider does not.
     Key { env: &'static str, required: bool },
-    /// The ChatGPT login stored by `codex login`. No key is asked for or kept.
     CodexLogin,
+}
+
+impl Auth {
+    fn falls_back_to_openrouter(self) -> bool {
+        match self {
+            Auth::Key { .. } => true,
+            Auth::CodexLogin => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialect {
     OpenAi,
     Anthropic,
-    /// OpenAI's Responses API, which the `codex` backend speaks.
     Responses,
 }
 
@@ -85,7 +89,6 @@ pub struct Gateway {
     /// it was asked: a server can be restarted with another size.
     windows: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
     keys: Arc<Mutex<HashMap<String, String>>>,
-    /// Where the ChatGPT login is stored; `None` without a home directory.
     codex_auth: Option<Arc<Path>>,
 }
 
@@ -194,37 +197,32 @@ impl Gateway {
         }
     }
 
-    /// What identifies the user on a request to `endpoint`.
     async fn credentials(&self, endpoint: &Endpoint) -> Result<Vec<(String, String)>> {
         match endpoint.auth {
             Auth::Key { .. } => Ok(auth_headers(&self.key(&endpoint.name)?)),
-            Auth::CodexLogin if self.codex_connected()? => self.codex_login().await,
+            Auth::CodexLogin if self.codex_plan_use_allowed()? => self.codex_login().await,
             Auth::CodexLogin => Err(Error::AuthRequired { provider: "codex (use /connect codex)".into() }),
         }
     }
 
-    fn codex_connected(&self) -> Result<bool> {
-        Ok(self.config.get(codex::CONNECTED_KEY)?.as_deref() == Some("true"))
+    fn codex_plan_use_allowed(&self) -> Result<bool> {
+        Ok(self.config.get(codex::PLAN_USE_ALLOWED_KEY)?.as_deref() == Some("true"))
     }
 
     async fn codex_login(&self) -> Result<Vec<(String, String)>> {
         let path = self.codex_auth.clone()
             .ok_or_else(|| Error::Unavailable("no home directory to find the ChatGPT login in".into()))?;
-        blocking::unblock(move || codex::login_headers(&path)).await
+        blocking::unblock(move || codex::read_login_headers_blocking(&path)).await
     }
 
     /// `openai/x` and `anthropic/x` are also OpenRouter ids: they go to the
     /// provider directly only when that provider has a key, else to OpenRouter.
-    /// `codex/x` is no OpenRouter id: it never falls back to a paid key.
     fn resolve_provider(&self, model: &str) -> Result<&Endpoint> {
-        if model.split_once('/').is_some_and(|(provider, _)| provider == codex::NAME) {
-            return self.endpoint(codex::NAME);
-        }
         if let Some((provider, _)) = model.split_once('/')
-            && self.endpoints.iter().any(|e| e.name == provider)
-            && self.key(provider).is_ok()
+            && let Some(endpoint) = self.endpoints.iter().find(|e| e.name == provider)
+            && (!endpoint.auth.falls_back_to_openrouter() || self.key(provider).is_ok())
         {
-            return self.endpoint(provider);
+            return Ok(endpoint);
         }
         self.endpoint("openrouter")
     }
@@ -253,7 +251,7 @@ impl Gateway {
                     let stored = self.secrets.get(&format!("{PROVIDER_KEY_PREFIX}{}", e.name))?;
                     (!required || stored.is_some(), Some(env.to_string()))
                 }
-                Auth::CodexLogin => (self.codex_connected()?, None),
+                Auth::CodexLogin => (self.codex_plan_use_allowed()?, None),
             };
             Ok(ProviderInfo {
                 id: e.name.clone(),
@@ -279,12 +277,10 @@ impl Gateway {
             let headers = match self.credentials(endpoint).await {
                 Ok(headers) => headers,
                 Err(Error::AuthRequired { .. }) => continue,
-                // An unreadable login must not hide the other providers.
-                Err(e) if endpoint.auth == Auth::CodexLogin => {
-                    last_error = Some(e);
+                Err(unreadable) => {
+                    last_error = Some(unreadable);
                     continue;
                 }
-                Err(e) => return Err(e),
             };
             if endpoint.name == "llamacpp" {
                 self.refresh_window(endpoint).await;
@@ -317,12 +313,15 @@ impl Gateway {
         Ok(out)
     }
 
-    async fn connect_now(&self, provider: &str, key: &str) -> Result<()> {
+    async fn connect_now(&self, provider: &str, key: Option<&str>) -> Result<()> {
         let endpoint = self.endpoint(provider)?.clone();
-        let headers = match endpoint.auth {
-            Auth::Key { .. } => auth_headers(key),
-            Auth::CodexLogin if key.is_empty() => self.codex_login().await?,
-            Auth::CodexLogin => return Err(Error::InvalidInput(
+        let headers = match (endpoint.auth, key) {
+            (Auth::Key { .. }, Some(key)) => auth_headers(key),
+            (Auth::Key { .. }, None) => {
+                return Err(Error::InvalidInput(format!("{provider} needs an API key")));
+            }
+            (Auth::CodexLogin, None) => self.codex_login().await?,
+            (Auth::CodexLogin, Some(_)) => return Err(Error::InvalidInput(
                 "codex uses your ChatGPT login, not an API key; for a key use /connect openai".into(),
             )),
         };
@@ -336,12 +335,12 @@ impl Gateway {
         if let Some(err) = status_error(response.status) {
             return Err(refused(&endpoint, err));
         }
-        match endpoint.auth {
-            Auth::Key { .. } => {
+        match key {
+            Some(key) => {
                 self.secrets.set(&format!("{PROVIDER_KEY_PREFIX}{provider}"), key)?;
                 lock(&self.keys).insert(provider.into(), key.into());
             }
-            Auth::CodexLogin => self.config.set(codex::CONNECTED_KEY, "true")?,
+            None => self.config.set(codex::PLAN_USE_ALLOWED_KEY, "true")?,
         }
         *write(&self.catalog) = None;
         Ok(())
@@ -412,7 +411,7 @@ impl ModelGateway for Gateway {
         Box::pin(async move { gateway.catalog().await })
     }
 
-    fn connect<'a>(&'a self, provider: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn connect<'a>(&'a self, provider: &'a str, key: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
         let gateway = self.clone();
         Box::pin(async move { gateway.connect_now(provider, key).await })
     }
@@ -466,7 +465,6 @@ fn status_error(status: u16) -> Option<Error> {
     }
 }
 
-/// A refusal, naming the provider that asked for other credentials.
 fn refused(endpoint: &Endpoint, error: Error) -> Error {
     match (error, endpoint.auth) {
         (Error::AuthRequired { .. }, Auth::CodexLogin) => codex::auth_required("login refused"),
@@ -764,8 +762,6 @@ impl SseParser {
         out
     }
 
-    /// One Responses event. A call is announced with its id and name; its
-    /// argument deltas then carry only the item's `output_index`.
     fn responses_event(&mut self, value: &Value) -> Vec<Result<Chunk>> {
         let index = value["output_index"].as_u64().unwrap_or(0);
         let delta = value["delta"].as_str().unwrap_or_default();
@@ -941,8 +937,6 @@ impl SlashCommandHandler for ModelCommand {
     }
 }
 
-/// `/connect <provider> [key]` — probes the provider and persists the key.
-/// `codex` takes none: it uses the ChatGPT login.
 struct ConnectCommand {
     gateway: Gateway,
 }
@@ -951,7 +945,7 @@ impl SlashCommandHandler for ConnectCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "connect".into(),
-            description: "Connect a provider with an API key".into(),
+            description: "Connect a provider: API key, or ChatGPT login for codex".into(),
             args_schema: Some(json!({"type": "object", "properties": {
                 "provider": {"type": "string"}, "key": {"type": "string"}
             }})),
@@ -967,8 +961,8 @@ impl SlashCommandHandler for ConnectCommand {
                 Error::InvalidInput("usage: /connect <provider> <key>".into())
             })?;
             let key = match (parts.next(), self.gateway.endpoint(provider)?.auth) {
-                (Some(key), _) => key,
-                (None, Auth::CodexLogin) => "",
+                (Some(key), _) => Some(key),
+                (None, Auth::CodexLogin) => None,
                 (None, Auth::Key { .. }) => {
                     return Err(Error::InvalidInput("usage: /connect <provider> <key>".into()));
                 }
@@ -1278,7 +1272,7 @@ mod tests {
         let secrets = Arc::new(Mem::default());
         let gw = Gateway::new(secrets.clone(), Arc::new(Mem::default()), once(reply(401, &[])));
         assert!(matches!(
-            block_on(gw.connect("openai", "sk-bad")),
+            block_on(gw.connect("openai", Some("sk-bad"))),
             Err(Error::AuthRequired { provider }) if provider == "openai"
         ));
         assert_eq!(SecretVault::get(secrets.as_ref(), "gateway.key.openai").unwrap(), None);
@@ -1298,19 +1292,18 @@ mod tests {
         let login = codex::tests::Login::expiring("connect", u64::MAX);
         let fake = fake(|req| if req.url.contains("chatgpt.com") { reply(200, &[LUNA]) } else { reply(500, &[]) });
         let (gw, store) = codex_gateway(&login, fake);
-        // A login on the machine is not used until it is connected.
         assert!(matches!(
             block_on(gw.stream("codex/gpt-6-luna", &[], &[])),
             Err(Error::AuthRequired { provider }) if provider.contains("/connect codex")
         ));
-        assert!(matches!(block_on(gw.connect("codex", "sk-key")), Err(Error::InvalidInput(_))));
+        assert!(matches!(block_on(gw.connect("codex", Some("sk-key"))), Err(Error::InvalidInput(_))));
 
-        block_on(gw.connect("codex", "")).unwrap();
+        block_on(gw.connect("codex", None)).unwrap();
         let info = |id: &str| block_on(gw.providers()).unwrap().into_iter().find(|p| p.id == id).unwrap();
         assert!(info("codex").configured && info("codex").api_key_env.is_none());
         assert!(!info("openai").configured);
         assert_eq!(info("openai").api_key_env.as_deref(), Some("OPENAI_API_KEY"));
-        assert_eq!(lock(&store.0).keys().collect::<Vec<_>>(), [codex::CONNECTED_KEY], "no token is copied");
+        assert_eq!(lock(&store.0).keys().collect::<Vec<_>>(), [codex::PLAN_USE_ALLOWED_KEY], "no token is copied");
         assert_eq!(block_on(gw.models()).unwrap()[0].id, "codex/gpt-6-luna");
         assert_eq!(gw.context_limit("codex/gpt-6-luna"), 272_000);
     }
@@ -1319,7 +1312,7 @@ mod tests {
     fn an_openai_key_does_not_connect_codex() {
         let login = codex::tests::Login::expiring("apart", u64::MAX);
         let (gw, _) = codex_gateway(&login, fake(|_| reply(200, &[r#"{"data":[]}"#])));
-        block_on(gw.connect("openai", "sk-1")).unwrap();
+        block_on(gw.connect("openai", Some("sk-1"))).unwrap();
         assert!(!block_on(gw.providers()).unwrap().into_iter().any(|p| p.id == "codex" && p.configured));
         assert_eq!(gw.resolve_provider("codex/gpt-6-luna").unwrap().name, "codex");
         assert_eq!(gw.resolve_provider("openai/gpt-6-luna").unwrap().name, "openai");
@@ -1340,7 +1333,7 @@ mod tests {
             ])
         });
         let (gw, _) = codex_gateway(&login, fake.clone());
-        block_on(gw.connect("codex", "")).unwrap();
+        block_on(gw.connect("codex", None)).unwrap();
         let chunks = drain(block_on(gw.stream("codex/gpt-6-luna", &[], &[])).unwrap());
         assert_eq!(chunks, [
             Ok(Chunk::TextDelta("hi".into())),

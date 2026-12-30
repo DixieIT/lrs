@@ -392,7 +392,7 @@ pub trait ModelGateway: Send + Sync {
     fn connect<'a>(
         &'a self,
         provider: &'a str,
-        key: &'a str,
+        key: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>>;
     fn default_model(&self) -> Option<String>;
     fn context_limit(&self, _model: &str) -> u64 {}
