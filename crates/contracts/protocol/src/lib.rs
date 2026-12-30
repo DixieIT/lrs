@@ -305,7 +305,8 @@ pub struct Health {
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub name: String,
-    pub api_key_env: String,
+    /// `None` for a provider that signs in without an API key.
+    pub api_key_env: Option<String>,
     pub base_url: String,
     pub connected: bool,
     pub models: Vec<String>,

@@ -17,7 +17,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show this list"),
     ("/theme", "switch theme (picker, or /theme <name>)"),
     ("/model", "switch model (picker, or /model <ref>)"),
-    ("/connect", "set a provider's API key (picker, or /connect <name>)"),
+    ("/connect", "connect a provider: API key, or ChatGPT login for codex"),
     ("/effort", "reasoning effort: low|medium|high|max|off"),
     ("/image", "attach the clipboard image (or ^p)"),
     ("/plugin", "enable or disable a plugin (picker)"),

@@ -32,8 +32,8 @@ mod tests {
     #[test]
     fn a_ref_without_a_known_prefix_belongs_to_openrouter() {
         let provs = vec![
-            Provider { name: "anthropic".into(), api_key_env: String::new(), base_url: String::new(), connected: false, models: vec![] },
-            Provider { name: "opencode-go".into(), api_key_env: String::new(), base_url: String::new(), connected: false, models: vec![] },
+            Provider { name: "anthropic".into(), api_key_env: None, base_url: String::new(), connected: false, models: vec![] },
+            Provider { name: "opencode-go".into(), api_key_env: None, base_url: String::new(), connected: false, models: vec![] },
         ];
         assert_eq!(split_ref("anthropic:claude-opus-5", &provs), ("anthropic".into(), "claude-opus-5"));
         // openrouter refs are bare and full of slashes; the ':' rule must not fire
@@ -45,8 +45,8 @@ mod tests {
     #[test]
     fn a_slash_ref_belongs_to_its_provider_only_while_that_provider_is_connected() {
         let provs = vec![
-            Provider { name: "llamacpp".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
-            Provider { name: "openai".into(), connected: false, api_key_env: String::new(), base_url: String::new(), models: vec![] },
+            Provider { name: "llamacpp".into(), connected: true, api_key_env: None, base_url: String::new(), models: vec![] },
+            Provider { name: "openai".into(), connected: false, api_key_env: None, base_url: String::new(), models: vec![] },
         ];
         assert_eq!(
             split_ref("llamacpp/inkling/Inkling-2-Mini-UD-Q4_K_M.gguf", &provs),
@@ -54,7 +54,7 @@ mod tests {
         );
         // No key for openai, so this is the OpenRouter id it has always been.
         assert_eq!(split_ref("openai/gpt-4o", &provs), ("openrouter".into(), "openai/gpt-4o"));
-        let keyed = vec![Provider { name: "openai".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] }];
+        let keyed = vec![Provider { name: "openai".into(), connected: true, api_key_env: None, base_url: String::new(), models: vec![] }];
         assert_eq!(split_ref("openai/gpt-4o", &keyed), ("openai".into(), "gpt-4o"));
     }
 }

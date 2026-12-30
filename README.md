@@ -120,6 +120,11 @@ that way. If your `PATH` is clean, plain `cargo` works.
 Completion: `/` opens the command menu, `@` opens project files. Images can be
 dropped onto the window, pasted, or attached with `/image` / `^p`.
 
+Providers: `/connect <name>` asks for an API key and bills it. `/connect codex` is
+separate from `openai`: it takes no key and uses the ChatGPT plan `codex login`
+signed in to; its models are `codex/<model>`. When that login expires, run
+`codex login` again.
+
 Commands: `/help` `/theme` `/model` `/connect` `/effort` `/image` `/plugin`
 `/extension` `/reload` `/resume` `/clear` `/expand` `/quit`. Plugin commands are
 registered by components and dispatched through `CommandBus`.

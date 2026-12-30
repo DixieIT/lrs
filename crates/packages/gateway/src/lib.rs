@@ -6,6 +6,8 @@
 //! `ctx.get(...)`; the package never imports a concrete persistence or transport
 //! component.
 
+mod codex;
+
 use futures_lite::StreamExt;
 use protocol::{CommandResult, CommandSpec, SessionMessage, ToolCallId};
 use sdk::{
@@ -17,6 +19,7 @@ use sdk::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::pin::Pin;
 use locks::{lock, read, write};
 use std::sync::{Arc, Mutex, RwLock};
@@ -45,17 +48,26 @@ const STREAM_IDLE_KEY: &str = "gateway.stream_idle_secs";
 struct Endpoint {
     name: String,
     base_url: String,
-    env: String,
-    /// `anthropic` changes the wire shape; everything else is OpenAI-compatible.
+    /// The wire shape of its requests and replies.
     dialect: Dialect,
-    /// A local server needs no key; a hosted provider does.
-    key_required: bool,
+    auth: Auth,
+}
+
+/// How a provider knows who is asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Auth {
+    /// An API key. A local server works without one; a hosted provider does not.
+    Key { env: &'static str, required: bool },
+    /// The ChatGPT login stored by `codex login`. No key is asked for or kept.
+    CodexLogin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialect {
     OpenAi,
     Anthropic,
+    /// OpenAI's Responses API, which the `codex` backend speaks.
+    Responses,
 }
 
 /// The live model list, and when it was fetched.
@@ -73,6 +85,8 @@ pub struct Gateway {
     /// it was asked: a server can be restarted with another size.
     windows: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
     keys: Arc<Mutex<HashMap<String, String>>>,
+    /// Where the ChatGPT login is stored; `None` without a home directory.
+    codex_auth: Option<Arc<Path>>,
 }
 
 impl Gateway {
@@ -81,32 +95,34 @@ impl Gateway {
             Endpoint {
                 name: "openrouter".into(),
                 base_url: "https://openrouter.ai/api/v1".into(),
-                env: "OPENROUTER_API_KEY".into(),
                 dialect: Dialect::OpenAi,
-                key_required: true,
+                auth: Auth::Key { env: "OPENROUTER_API_KEY", required: true },
             },
             Endpoint {
                 name: "openai".into(),
                 base_url: "https://api.openai.com/v1".into(),
-                env: "OPENAI_API_KEY".into(),
                 dialect: Dialect::OpenAi,
-                key_required: true,
+                auth: Auth::Key { env: "OPENAI_API_KEY", required: true },
             },
             Endpoint {
                 name: "anthropic".into(),
                 base_url: "https://api.anthropic.com/v1".into(),
-                env: "ANTHROPIC_API_KEY".into(),
                 dialect: Dialect::Anthropic,
-                key_required: true,
+                auth: Auth::Key { env: "ANTHROPIC_API_KEY", required: true },
+            },
+            Endpoint {
+                name: codex::NAME.into(),
+                base_url: codex::BASE_URL.into(),
+                dialect: Dialect::Responses,
+                auth: Auth::CodexLogin,
             },
             // A llama.cpp `llama-server` (or any OpenAI-compatible local server).
             Endpoint {
                 name: "llamacpp".into(),
                 base_url: config.get(LLAMACPP_URL_KEY).ok().flatten()
                     .unwrap_or_else(|| LLAMACPP_DEFAULT_URL.into()),
-                env: "LLAMACPP_API_KEY".into(),
                 dialect: Dialect::OpenAi,
-                key_required: false,
+                auth: Auth::Key { env: "LLAMACPP_API_KEY", required: false },
             },
         ];
         Self {
@@ -117,6 +133,7 @@ impl Gateway {
             catalog: Arc::new(RwLock::new(None)),
             windows: Arc::new(Mutex::new(HashMap::new())),
             keys: Arc::new(Mutex::new(HashMap::new())),
+            codex_auth: codex::auth_file().map(Arc::from),
         }
     }
 
@@ -152,7 +169,7 @@ impl Gateway {
             return;
         }
         let root = endpoint.base_url.trim_end_matches('/').trim_end_matches("/v1");
-        let n = match self.get_body(&format!("{root}/props"), "", CONNECT_TIMEOUT).await {
+        let n = match self.get_body(&format!("{root}/props"), Vec::new(), CONNECT_TIMEOUT).await {
             Ok(body) => serde_json::from_slice::<Value>(&body).map_or(0, |props| props_window(&props)),
             Err(_) => 0,
         };
@@ -164,17 +181,45 @@ impl Gateway {
         if let Some(k) = lock(&self.keys).get(provider) {
             return Ok(k.clone());
         }
-        match self.secrets.get(&format!("{PROVIDER_KEY_PREFIX}{provider}"))? {
-            Some(k) => Ok(k),
-            // A keyless endpoint is called without an Authorization header.
-            None if self.endpoint(provider).is_ok_and(|e| !e.key_required) => Ok(String::new()),
-            None => Err(Error::AuthRequired { provider: format!("{provider} (set {})", self.endpoint(provider).map(|e| e.env.as_str()).unwrap_or("API_KEY")) }),
+        if let Some(k) = self.secrets.get(&format!("{PROVIDER_KEY_PREFIX}{provider}"))? {
+            return Ok(k);
         }
+        match self.endpoint(provider)?.auth {
+            // A keyless endpoint is called without an Authorization header.
+            Auth::Key { required: false, .. } => Ok(String::new()),
+            Auth::Key { env, required: true } => {
+                Err(Error::AuthRequired { provider: format!("{provider} (set {env})") })
+            }
+            Auth::CodexLogin => Err(Error::InvalidInput(format!("{provider} has no API key"))),
+        }
+    }
+
+    /// What identifies the user on a request to `endpoint`.
+    async fn credentials(&self, endpoint: &Endpoint) -> Result<Vec<(String, String)>> {
+        match endpoint.auth {
+            Auth::Key { .. } => Ok(auth_headers(&self.key(&endpoint.name)?)),
+            Auth::CodexLogin if self.codex_connected()? => self.codex_login().await,
+            Auth::CodexLogin => Err(Error::AuthRequired { provider: "codex (use /connect codex)".into() }),
+        }
+    }
+
+    fn codex_connected(&self) -> Result<bool> {
+        Ok(self.config.get(codex::CONNECTED_KEY)?.as_deref() == Some("true"))
+    }
+
+    async fn codex_login(&self) -> Result<Vec<(String, String)>> {
+        let path = self.codex_auth.clone()
+            .ok_or_else(|| Error::Unavailable("no home directory to find the ChatGPT login in".into()))?;
+        blocking::unblock(move || codex::login_headers(&path)).await
     }
 
     /// `openai/x` and `anthropic/x` are also OpenRouter ids: they go to the
     /// provider directly only when that provider has a key, else to OpenRouter.
+    /// `codex/x` is no OpenRouter id: it never falls back to a paid key.
     fn resolve_provider(&self, model: &str) -> Result<&Endpoint> {
+        if model.split_once('/').is_some_and(|(provider, _)| provider == codex::NAME) {
+            return self.endpoint(codex::NAME);
+        }
         if let Some((provider, _)) = model.split_once('/')
             && self.endpoints.iter().any(|e| e.name == provider)
             && self.key(provider).is_ok()
@@ -185,11 +230,11 @@ impl Gateway {
     }
 
     /// A GET that must answer 2xx; the body is read whole.
-    async fn get_body(&self, url: &str, key: &str, timeout: Duration) -> Result<Vec<u8>> {
+    async fn get_body(&self, url: &str, headers: Vec<(String, String)>, timeout: Duration) -> Result<Vec<u8>> {
         let response = self.http.send(HttpRequest {
             method: HttpMethod::Get,
             url: url.into(),
-            headers: auth_headers(key),
+            headers,
             body: Vec::new(),
             timeout: Some(timeout),
         }).await?;
@@ -203,14 +248,19 @@ impl Gateway {
 impl Gateway {
     fn provider_list(&self) -> Result<Vec<ProviderInfo>> {
         self.endpoints.iter().map(|e| {
-            let configured = !e.key_required || self.secrets
-                .get(&format!("{PROVIDER_KEY_PREFIX}{}", e.name))?
-                .is_some();
+            let (configured, api_key_env) = match e.auth {
+                Auth::Key { env, required } => {
+                    let stored = self.secrets.get(&format!("{PROVIDER_KEY_PREFIX}{}", e.name))?;
+                    (!required || stored.is_some(), Some(env.to_string()))
+                }
+                Auth::CodexLogin => (self.codex_connected()?, None),
+            };
             Ok(ProviderInfo {
                 id: e.name.clone(),
                 name: e.name.clone(),
                 base_url: e.base_url.clone(),
                 configured,
+                api_key_env,
             })
         }).collect()
     }
@@ -226,16 +276,21 @@ impl Gateway {
         let mut out = Vec::new();
         let mut last_error = None;
         for endpoint in self.endpoints.iter() {
-            let key = match self.key(&endpoint.name) {
-                Ok(k) => k,
+            let headers = match self.credentials(endpoint).await {
+                Ok(headers) => headers,
                 Err(Error::AuthRequired { .. }) => continue,
+                // An unreadable login must not hide the other providers.
+                Err(e) if endpoint.auth == Auth::CodexLogin => {
+                    last_error = Some(e);
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if endpoint.name == "llamacpp" {
                 self.refresh_window(endpoint).await;
             }
-            let url = format!("{}/models", endpoint.base_url);
-            match self.get_body(&url, &key, CONNECT_TIMEOUT).await {
+            match self.get_body(&models_url(endpoint), headers, CONNECT_TIMEOUT).await {
+                Ok(body) if endpoint.auth == Auth::CodexLogin => out.extend(codex::models(&body)),
                 Ok(body) => {
                     if let Ok(list) = serde_json::from_slice::<ModelsResponse>(&body) {
                         for m in list.data {
@@ -264,22 +319,30 @@ impl Gateway {
 
     async fn connect_now(&self, provider: &str, key: &str) -> Result<()> {
         let endpoint = self.endpoint(provider)?.clone();
-        let url = format!("{}/models", endpoint.base_url);
+        let headers = match endpoint.auth {
+            Auth::Key { .. } => auth_headers(key),
+            Auth::CodexLogin if key.is_empty() => self.codex_login().await?,
+            Auth::CodexLogin => return Err(Error::InvalidInput(
+                "codex uses your ChatGPT login, not an API key; for a key use /connect openai".into(),
+            )),
+        };
         let response = self.http.send(HttpRequest {
             method: HttpMethod::Get,
-            url,
-            headers: auth_headers(key),
+            url: models_url(&endpoint),
+            headers,
             body: Vec::new(),
             timeout: Some(CONNECT_TIMEOUT),
         }).await?;
         if let Some(err) = status_error(response.status) {
-            if let Error::AuthRequired { .. } = err {
-                return Err(Error::AuthRequired { provider: provider.into() });
-            }
-            return Err(err);
+            return Err(refused(&endpoint, err));
         }
-        self.secrets.set(&format!("{PROVIDER_KEY_PREFIX}{provider}"), key)?;
-        lock(&self.keys).insert(provider.into(), key.into());
+        match endpoint.auth {
+            Auth::Key { .. } => {
+                self.secrets.set(&format!("{PROVIDER_KEY_PREFIX}{provider}"), key)?;
+                lock(&self.keys).insert(provider.into(), key.into());
+            }
+            Auth::CodexLogin => self.config.set(codex::CONNECTED_KEY, "true")?,
+        }
         *write(&self.catalog) = None;
         Ok(())
     }
@@ -292,7 +355,7 @@ impl Gateway {
         if endpoint.name == "llamacpp" {
             self.refresh_window(&endpoint).await;
         }
-        let key = self.key(&endpoint.name)?;
+        let mut headers = self.credentials(&endpoint).await?;
         // OpenRouter ids keep their vendor prefix; a direct provider drops it.
         let wire_model = if endpoint.name == "openrouter" {
             model
@@ -311,10 +374,14 @@ impl Gateway {
                 "messages": messages.iter().filter(|m| m.role != protocol::Role::System)
                     .map(|m| json!({"role": role_name(m.role), "content": m.content})).collect::<Vec<_>>(),
             }),
+            Dialect::Responses => codex::body(wire_model, messages, tools),
         };
-        let url = format!("{}/chat/completions", endpoint.base_url);
+        let path = match endpoint.dialect {
+            Dialect::OpenAi | Dialect::Anthropic => "chat/completions",
+            Dialect::Responses => "responses",
+        };
+        let url = format!("{}/{path}", endpoint.base_url);
         let idle = self.stream_idle_limit();
-        let mut headers = auth_headers(&key);
         headers.push(("Content-Type".into(), "application/json".into()));
         let payload = serde_json::to_vec(&body).map_err(|e| Error::Internal(e.to_string()))?;
         // The wait for the reply to start is the silence that is given up on.
@@ -326,7 +393,7 @@ impl Gateway {
             timeout: Some(idle),
         }).await.map_err(|e| open_error(e, idle))?;
         if let Some(err) = status_error(response.status) {
-            return Err(err);
+            return Err(refused(&endpoint, err));
         }
         Ok(Box::pin(Replies::new(response.body, endpoint.dialect, idle)))
     }
@@ -396,6 +463,22 @@ fn status_error(status: u16) -> Option<Error> {
         429 => Some(Error::RateLimited { provider: "provider".into(), retry_after: None }),
         400..=499 => Some(Error::InvalidInput(format!("provider rejected request ({status})"))),
         _ => Some(Error::Unavailable(format!("provider answered with status {status}"))),
+    }
+}
+
+/// A refusal, naming the provider that asked for other credentials.
+fn refused(endpoint: &Endpoint, error: Error) -> Error {
+    match (error, endpoint.auth) {
+        (Error::AuthRequired { .. }, Auth::CodexLogin) => codex::auth_required("login refused"),
+        (Error::AuthRequired { .. }, Auth::Key { .. }) => Error::AuthRequired { provider: endpoint.name.clone() },
+        (other, _) => other,
+    }
+}
+
+fn models_url(endpoint: &Endpoint) -> String {
+    match endpoint.auth {
+        Auth::Key { .. } => format!("{}/models", endpoint.base_url),
+        Auth::CodexLogin => codex::models_url(&endpoint.base_url),
     }
 }
 
@@ -676,8 +759,51 @@ impl SseParser {
                     _ => {}
                 }
             }
+            Dialect::Responses => out.extend(self.responses_event(&value)),
         }
         out
+    }
+
+    /// One Responses event. A call is announced with its id and name; its
+    /// argument deltas then carry only the item's `output_index`.
+    fn responses_event(&mut self, value: &Value) -> Vec<Result<Chunk>> {
+        let index = value["output_index"].as_u64().unwrap_or(0);
+        let delta = value["delta"].as_str().unwrap_or_default();
+        match value["type"].as_str().unwrap_or_default() {
+            "response.output_text.delta" => vec![Ok(Chunk::TextDelta(delta.into()))],
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                vec![Ok(Chunk::Thinking(delta.into()))]
+            }
+            "response.output_item.added" if value["item"]["type"] == "function_call" => {
+                let id = value["item"]["call_id"].as_str()
+                    .map_or_else(|| format!("call-{index}"), str::to_string);
+                self.call_ids.insert(index, id.clone());
+                vec![Ok(Chunk::ToolCallChunk {
+                    id: ToolCallId::new(id),
+                    name: value["item"]["name"].as_str().map(str::to_string),
+                    arguments_delta: String::new(),
+                })]
+            }
+            "response.function_call_arguments.delta" => {
+                let id = self.call_ids.get(&index).cloned().unwrap_or_else(|| format!("call-{index}"));
+                vec![Ok(Chunk::ToolCallChunk { id: ToolCallId::new(id), name: None, arguments_delta: delta.into() })]
+            }
+            "response.failed" => vec![Err(map_provider_error(&value["response"]))],
+            "error" => vec![Err(map_provider_error(value))],
+            "response.completed" | "response.incomplete" => {
+                let usage = &value["response"]["usage"];
+                let mut out = Vec::new();
+                if usage.is_object() {
+                    out.push(Ok(Chunk::Usage {
+                        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+                        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+                    }));
+                }
+                out.extend(self.end());
+                out
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The body ended: a stream that never said it was done still is.
@@ -815,7 +941,8 @@ impl SlashCommandHandler for ModelCommand {
     }
 }
 
-/// `/connect <provider> <key>` — probes the provider and persists the key.
+/// `/connect <provider> [key]` — probes the provider and persists the key.
+/// `codex` takes none: it uses the ChatGPT login.
 struct ConnectCommand {
     gateway: Gateway,
 }
@@ -839,9 +966,13 @@ impl SlashCommandHandler for ConnectCommand {
             let provider = parts.next().ok_or_else(|| {
                 Error::InvalidInput("usage: /connect <provider> <key>".into())
             })?;
-            let key = parts.next().ok_or_else(|| {
-                Error::InvalidInput("usage: /connect <provider> <key>".into())
-            })?;
+            let key = match (parts.next(), self.gateway.endpoint(provider)?.auth) {
+                (Some(key), _) => key,
+                (None, Auth::CodexLogin) => "",
+                (None, Auth::Key { .. }) => {
+                    return Err(Error::InvalidInput("usage: /connect <provider> <key>".into()));
+                }
+            };
             self.gateway.connect(provider, key).await?;
             // A successful connection with no explicit model must still leave a
             // usable default: resolve the live catalog and pin its first entry.
@@ -1151,6 +1282,83 @@ mod tests {
             Err(Error::AuthRequired { provider }) if provider == "openai"
         ));
         assert_eq!(SecretVault::get(secrets.as_ref(), "gateway.key.openai").unwrap(), None);
+    }
+
+    const LUNA: &str = r#"{"models":[{"slug":"gpt-6-luna","context_window":272000}]}"#;
+
+    fn codex_gateway(login: &codex::tests::Login, http: Arc<Fake>) -> (Gateway, Arc<Mem>) {
+        let store = Arc::new(Mem::default());
+        let mut gw = Gateway::new(store.clone(), store.clone(), http);
+        gw.codex_auth = Some(Arc::from(login.path()));
+        (gw, store)
+    }
+
+    #[test]
+    fn connecting_codex_uses_the_login_and_leaves_openai_alone() {
+        let login = codex::tests::Login::expiring("connect", u64::MAX);
+        let fake = fake(|req| if req.url.contains("chatgpt.com") { reply(200, &[LUNA]) } else { reply(500, &[]) });
+        let (gw, store) = codex_gateway(&login, fake);
+        // A login on the machine is not used until it is connected.
+        assert!(matches!(
+            block_on(gw.stream("codex/gpt-6-luna", &[], &[])),
+            Err(Error::AuthRequired { provider }) if provider.contains("/connect codex")
+        ));
+        assert!(matches!(block_on(gw.connect("codex", "sk-key")), Err(Error::InvalidInput(_))));
+
+        block_on(gw.connect("codex", "")).unwrap();
+        let info = |id: &str| block_on(gw.providers()).unwrap().into_iter().find(|p| p.id == id).unwrap();
+        assert!(info("codex").configured && info("codex").api_key_env.is_none());
+        assert!(!info("openai").configured);
+        assert_eq!(info("openai").api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        assert_eq!(lock(&store.0).keys().collect::<Vec<_>>(), [codex::CONNECTED_KEY], "no token is copied");
+        assert_eq!(block_on(gw.models()).unwrap()[0].id, "codex/gpt-6-luna");
+        assert_eq!(gw.context_limit("codex/gpt-6-luna"), 272_000);
+    }
+
+    #[test]
+    fn an_openai_key_does_not_connect_codex() {
+        let login = codex::tests::Login::expiring("apart", u64::MAX);
+        let (gw, _) = codex_gateway(&login, fake(|_| reply(200, &[r#"{"data":[]}"#])));
+        block_on(gw.connect("openai", "sk-1")).unwrap();
+        assert!(!block_on(gw.providers()).unwrap().into_iter().any(|p| p.id == "codex" && p.configured));
+        assert_eq!(gw.resolve_provider("codex/gpt-6-luna").unwrap().name, "codex");
+        assert_eq!(gw.resolve_provider("openai/gpt-6-luna").unwrap().name, "openai");
+    }
+
+    #[test]
+    fn a_codex_turn_goes_to_the_responses_api_and_streams_text_calls_and_usage() {
+        let login = codex::tests::Login::expiring("turn", u64::MAX);
+        let fake = fake(|req| {
+            if req.method == HttpMethod::Get {
+                return reply(200, &[LUNA]);
+            }
+            reply(200, &[
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"ls\"}}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{}\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"error\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n",
+            ])
+        });
+        let (gw, _) = codex_gateway(&login, fake.clone());
+        block_on(gw.connect("codex", "")).unwrap();
+        let chunks = drain(block_on(gw.stream("codex/gpt-6-luna", &[], &[])).unwrap());
+        assert_eq!(chunks, [
+            Ok(Chunk::TextDelta("hi".into())),
+            Ok(Chunk::ToolCallChunk { id: "c1".into(), name: Some("ls".into()), arguments_delta: String::new() }),
+            Ok(Chunk::ToolCallChunk { id: "c1".into(), name: None, arguments_delta: "{}".into() }),
+            Ok(Chunk::Usage { input_tokens: 7, output_tokens: 3 }),
+            Ok(Chunk::Done),
+        ]);
+        let seen = lock(&fake.seen);
+        let sent = seen.last().unwrap();
+        assert_eq!(sent.url, "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(serde_json::from_slice::<Value>(&sent.body).unwrap()["model"], "gpt-6-luna");
+    }
+
+    #[test]
+    fn a_failed_codex_reply_is_an_error_with_its_message() {
+        let raw = r#"data: {"type":"response.failed","response":{"error":{"message":"plan limit"}}}"#;
+        assert!(matches!(&parse_sse(raw, Dialect::Responses)[0], Err(Error::Unavailable(m)) if m == "plan limit"));
     }
 
     #[test]

@@ -661,7 +661,11 @@ impl App {
             }
             return;
         };
-        self.overlay = Some(Overlay::Ask(Ask::connect(&p.name, &p.api_key_env, p.connected)));
+        match &p.api_key_env {
+            Some(env) => self.overlay = Some(Overlay::Ask(Ask::connect(&p.name, env, p.connected))),
+            // It signs in with a login made elsewhere: there is nothing to type.
+            None => self.connect(provider, ""),
+        }
     }
 
     /// Persist a model choice. The write and the context-limit lookup both go
@@ -694,7 +698,8 @@ impl App {
     /// Hand the key to the server, which validates it against the provider before
     /// saving. That probe is a remote call, hence the thread.
     fn connect(&mut self, provider: &str, key: &str) {
-        self.notice(format!("validating key against {provider}…"), Level::Info);
+        let what = if key.is_empty() { "checking the login of" } else { "validating key against" };
+        self.notice(format!("{what} {provider}…"), Level::Info);
         let client = self.client.clone();
         let tx = self.side_tx.clone();
         let (provider, key) = (provider.to_string(), key.to_string());
@@ -1248,7 +1253,11 @@ impl App {
                 Side::Connected { provider, error } => match error {
                     Some(e) => {
                         self.notice(format!("{provider}: {e}"), Level::Error);
-                        self.open_connect(&provider); // straight back to the prompt
+                        // Straight back to the prompt, for a provider that has one.
+                        // Without a key to retype, a retry would fail the same way.
+                        if self.catalog.providers.iter().any(|p| p.name == provider && p.api_key_env.is_some()) {
+                            self.open_connect(&provider);
+                        }
                     }
                     None => {
                         self.notice(format!("connected — {provider}"), Level::Info);
@@ -2159,14 +2168,14 @@ mod tests {
             providers: vec![
                 Provider {
                     name: "anthropic".into(),
-                    api_key_env: "ANTHROPIC_API_KEY".into(),
+                    api_key_env: Some("ANTHROPIC_API_KEY".into()),
                     base_url: "https://api.anthropic.com/v1".into(),
                     connected: true,
                     models: vec![]
                 },
                 Provider {
                     name: "opencode-go".into(),
-                    api_key_env: "OPENCODE_API_KEY".into(),
+                    api_key_env: Some("OPENCODE_API_KEY".into()),
                     base_url: "https://opencode.ai/zen/go/v1".into(),
                     connected: false,
                     models: vec![]
@@ -2230,7 +2239,7 @@ mod tests {
             .send(Side::Catalog {
                 models: vec!["anthropic:claude-opus-5".into()],
                 current: "anthropic:claude-opus-5".into(),
-                providers: vec![Provider { name: "anthropic".into(), api_key_env: String::new(), base_url: String::new(), connected: false, models: vec![] }],
+                providers: vec![Provider { name: "anthropic".into(), api_key_env: None, base_url: String::new(), connected: false, models: vec![] }],
                 error: None,
             })
             .unwrap();
@@ -2320,6 +2329,28 @@ mod tests {
         assert!(matches!(a.overlay, Some(Overlay::Ask(_))), "must not drop the user back to the prompt");
         let said = format!("{:?}", a.blocks);
         assert!(said.contains("401"), "the reason was swallowed: {said}");
+    }
+
+    #[test]
+    fn a_provider_without_a_key_connects_at_once_and_a_failure_does_not_loop() {
+        let mut a = app();
+        with_catalog(&mut a);
+        a.catalog.providers.push(Provider {
+            name: "codex".into(), api_key_env: None, base_url: String::new(), connected: false, models: vec![],
+        });
+        a.open_connect("codex");
+        assert!(!a.overlay_open(), "asked for a key codex does not have");
+        let said = format!("{:?}", a.blocks);
+        assert!(said.contains("checking the login of codex"), "{said}");
+
+        let before = a.blocks.len();
+        a.side_tx
+            .send(Side::Connected { provider: "codex".into(), error: Some("run `codex login`".into()) })
+            .unwrap();
+        a.pump();
+        assert!(!a.overlay_open());
+        let said = format!("{:?}", &a.blocks[before..]);
+        assert!(said.contains("codex login") && !said.contains("checking the login"), "{said}");
     }
 
     #[test]
@@ -3326,8 +3357,8 @@ mod tests {
     fn the_model_picker_finds_a_group_and_a_fragment_typed_together() {
         let mut a = app();
         a.catalog.providers = vec![
-            Provider { name: "llamacpp".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
-            Provider { name: "openrouter".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
+            Provider { name: "llamacpp".into(), connected: true, api_key_env: None, base_url: String::new(), models: vec![] },
+            Provider { name: "openrouter".into(), connected: true, api_key_env: None, base_url: String::new(), models: vec![] },
         ];
         a.catalog.models = vec![
             "llamacpp/hy-local/x.gguf".into(),
@@ -3348,8 +3379,8 @@ mod tests {
     fn a_local_servers_models_are_listed_under_it_not_under_openrouter() {
         let mut a = app();
         a.catalog.providers = vec![
-            Provider { name: "llamacpp".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
-            Provider { name: "openrouter".into(), connected: true, api_key_env: String::new(), base_url: String::new(), models: vec![] },
+            Provider { name: "llamacpp".into(), connected: true, api_key_env: None, base_url: String::new(), models: vec![] },
+            Provider { name: "openrouter".into(), connected: true, api_key_env: None, base_url: String::new(), models: vec![] },
         ];
         a.catalog.models = vec![
             "thinkingmachines/inkling-2-mini".into(),

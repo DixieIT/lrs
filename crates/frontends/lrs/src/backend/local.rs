@@ -193,7 +193,7 @@ impl Backend for LocalBackend {
         Ok(providers
             .into_iter().map(|p| Provider {
                 name: p.name,
-                api_key_env: format!("{}_API_KEY", p.id.to_uppercase()),
+                api_key_env: p.api_key_env,
                 base_url: p.base_url,
                 connected: p.configured,
                 models: vec![],

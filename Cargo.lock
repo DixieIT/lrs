@@ -715,6 +715,8 @@ name = "gateway"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "base64",
+ "blocking",
  "futures-core",
  "futures-lite",
  "futures-timer",

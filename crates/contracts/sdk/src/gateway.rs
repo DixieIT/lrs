@@ -12,6 +12,8 @@ pub struct ProviderInfo {
     pub base_url: String,
     /// Never carries an API key.
     pub configured: bool,
+    /// The variable its API key is known by; `None` when it signs in without one.
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
