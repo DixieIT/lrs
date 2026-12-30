@@ -238,7 +238,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("^o", "expand or collapse all tool output"),
     ("^p · ^v", "attach the clipboard image (^v if your terminal passes it on)"),
     ("^w / ^u", "delete the word before the caret / clear the prompt"),
-    ("^c", "stop the turn, then clear the prompt, then quit; again while stopping quits now"),
+    ("^c", "clear the prompt, then stop the turn, then quit; again while stopping quits now"),
     ("esc", "cancel the turn, or clear the prompt"),
     ("drag", "select and copy · shift+drag for the terminal's own selection"),
 ];

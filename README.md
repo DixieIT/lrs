@@ -109,7 +109,7 @@ that way. If your `PATH` is clean, plain `cargo` works.
 | `↑`/`↓` | prompt history (the completion menu, while it's open) |
 | `^o` | expand/collapse all tool output |
 | `!` | on an empty prompt: a command to run here; its output goes to the model |
-| `^c` | stop the turn or command, then clear the input, then quit |
+| `^c` | clear the input, then stop the turn or command, then quit |
 | `esc` | stop the turn or command, or clear the input |
 | `^p` | attach the clipboard image (`^v` too, where the terminal passes it on) |
 | `pgup`/`pgdn`, `^↑`/`^↓` | scroll |

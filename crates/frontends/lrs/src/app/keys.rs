@@ -390,18 +390,18 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     app.selection = None;
 
     if ctrl {
-        // Escalating, like a shell: stop what's running, else throw away what
-        // you typed, and only quit once there is nothing left to interrupt.
-        // Reaching the exit therefore always takes a deliberate second press
-        // after a non-empty prompt. While a stop is already under way the
-        // second press leaves: a turn that will not stop must not hold you.
+        // Escalating, cheapest loss first: throw away what you typed, else stop
+        // what's running, and only quit once there is nothing left to
+        // interrupt. `esc` stops at once whatever is typed. While a stop is
+        // already under way the next press on an empty prompt leaves: a turn
+        // that will not stop must not hold you.
         if k.code == KeyCode::Char('c') {
-            if app.working() && app.cancelling() {
+            if !app.ed.is_empty() {
+                app.ed.clear();
+            } else if app.working() && app.cancelling() {
                 app.should_quit = true;
             } else if app.working() {
                 app.cancel();
-            } else if !app.ed.is_empty() {
-                app.ed.clear();
             } else if app.ed.shell_mode() {
                 app.ed.leave_shell();
             } else {
@@ -1217,6 +1217,31 @@ pub(crate) mod tests {
 
         press(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(a.should_quit, "second press on an empty prompt quits");
+    }
+
+    #[test]
+    fn ctrl_c_clears_what_is_typed_before_it_stops_the_turn() {
+        let mut a = app();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        a.turn = Some(crate::app::run::Turn { job_id: "job".into(), events: rx, stopping: false });
+        a.ed.set("mezza frase");
+
+        press(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(a.ed.is_empty(), "the first press drops the text");
+        assert!(a.working() && !a.cancelling(), "and leaves the turn running");
+
+        press(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(a.cancelling() && !a.should_quit, "the second one stops the turn");
+    }
+
+    #[test]
+    fn esc_stops_the_turn_even_with_text_typed() {
+        let mut a = app();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        a.turn = Some(crate::app::run::Turn { job_id: "job".into(), events: rx, stopping: false });
+        a.ed.set("mezza frase");
+        press(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(a.cancelling());
     }
 
     #[test]
