@@ -16,6 +16,7 @@ use crate::url::{Scheme, Target};
 use futures_rustls::TlsConnector;
 use http_body_util::Full;
 use hyper::body::{Body as _, Bytes, Incoming};
+use hyper::client::conn::TrySendError;
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::{HOST, PROXY_AUTHORIZATION};
 use hyper::{Method, Request, Response};
@@ -35,7 +36,8 @@ const IDLE_TTL: Duration = Duration::from_secs(60);
 
 type Origin = (Scheme, String, u16);
 type Driver = Pin<Box<dyn Future<Output = std::result::Result<(), hyper::Error>> + Send>>;
-type Sending = Pin<Box<dyn Future<Output = std::result::Result<Response<Incoming>, hyper::Error>> + Send>>;
+type Sent = std::result::Result<Response<Incoming>, TrySendError<Request<Full<Bytes>>>>;
+type Sending = Pin<Box<dyn Future<Output = Sent> + Send>>;
 
 /// The default client: hyper over TCP or rustls, with a keep-alive pool and
 /// the proxies of the environment. Cheap to clone-by-`Arc`; share one.
@@ -94,9 +96,13 @@ impl Inner {
         let origin: Origin = (target.scheme, target.host.clone(), target.port);
         // A pooled connection the peer has closed since its last use fails
         // before any reply: the next one is tried, and at last a fresh one.
+        // A request the peer may already be acting on is not sent again,
+        // unless repeating it is harmless.
         while let Some(mut live) = self.pool.take(&origin) {
-            if let Ok(response) = live.exchange(build_request(&target, &request, route.as_ref())?).await {
-                return Ok(self.reply(origin, live, response));
+            match live.exchange(build_request(&target, &request, route.as_ref())?).await {
+                Ok(response) => return Ok(self.reply(origin, live, response)),
+                Err(broken) if broken.unsent || repeatable(request.method) => {}
+                Err(broken) => return Err(unavailable(broken.why)),
             }
         }
         let transport = dial(&target, route.as_ref(), &self.tls).await?;
@@ -104,7 +110,7 @@ impl Inner {
         let response = live
             .exchange(build_request(&target, &request, route.as_ref())?)
             .await
-            .map_err(unavailable)?;
+            .map_err(|broken| unavailable(broken.why))?;
         Ok(self.reply(origin, live, response))
     }
 
@@ -136,6 +142,22 @@ struct Live {
     driver: Option<Driver>,
 }
 
+/// Why a connection ended before the reply head.
+#[derive(Debug)]
+struct Broken {
+    why: String,
+    /// No byte of the request was written, so the peer cannot have acted on it.
+    unsent: bool,
+}
+
+/// Whether sending a request twice has the same effect as sending it once.
+fn repeatable(method: HttpMethod) -> bool {
+    match method {
+        HttpMethod::Get => true,
+        HttpMethod::Post => false,
+    }
+}
+
 async fn establish(transport: Transport) -> Result<Live> {
     let (send, conn) = hyper::client::conn::http1::handshake(IoAdapter::new(transport))
         .await
@@ -153,8 +175,8 @@ impl Live {
     }
 
     /// Sends `request` and waits for the reply head. Whatever ends the
-    /// connection before that is an `Err` (its text), so the caller may retry.
-    async fn exchange(&mut self, request: Request<Full<Bytes>>) -> std::result::Result<Response<Incoming>, String> {
+    /// connection before that is a `Broken`, which says if a retry is safe.
+    async fn exchange(&mut self, request: Request<Full<Bytes>>) -> std::result::Result<Response<Incoming>, Broken> {
         let mut request = Some(request);
         let mut sending: Option<Sending> = None;
         poll_fn(|cx| {
@@ -173,24 +195,28 @@ impl Live {
             loop {
                 if let Some(fut) = sending.as_mut() {
                     return match fut.as_mut().poll(cx) {
-                        Poll::Ready(reply) => Poll::Ready(reply.map_err(|e| e.to_string())),
+                        Poll::Ready(reply) => Poll::Ready(reply.map_err(|e| Broken {
+                            // hyper hands the request back only if it never began to write it.
+                            unsent: e.message().is_some(),
+                            why: e.into_error().to_string(),
+                        })),
                         Poll::Pending => match ended.take() {
-                            Some(why) => Poll::Ready(Err(why)),
+                            Some(why) => Poll::Ready(Err(Broken { why, unsent: false })),
                             None => Poll::Pending,
                         },
                     };
                 }
                 if let Some(why) = ended.take() {
-                    return Poll::Ready(Err(why));
+                    return Poll::Ready(Err(Broken { why, unsent: true }));
                 }
                 match self.send.poll_ready(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e.to_string())),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(Broken { why: e.to_string(), unsent: true })),
                     Poll::Ready(Ok(())) => {
                         let Some(request) = request.take() else {
-                            return Poll::Ready(Err("request sent twice".to_string()));
+                            return Poll::Ready(Err(Broken { why: "request sent twice".to_string(), unsent: false }));
                         };
-                        sending = Some(Box::pin(self.send.send_request(request)));
+                        sending = Some(Box::pin(self.send.try_send_request(request)));
                     }
                 }
             }

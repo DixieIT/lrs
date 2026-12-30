@@ -62,6 +62,10 @@ fn get(url: &str) -> HttpRequest {
     HttpRequest { method: HttpMethod::Get, url: url.into(), headers: vec![], body: vec![], timeout: Some(Duration::from_secs(5)) }
 }
 
+fn post(url: &str) -> HttpRequest {
+    HttpRequest { method: HttpMethod::Post, body: b"prompt".to_vec(), ..get(url) }
+}
+
 fn client() -> NetHttpClient {
     NetHttpClient::new(Proxies::default()).unwrap()
 }
@@ -178,6 +182,58 @@ fn a_pooled_connection_the_peer_closed_is_replaced() {
     let (status, _, second) = read_all(block_on(client.send(get(&format!("{url}/")))).unwrap());
     assert_eq!((status, second.as_slice()), (200, b"ok".as_slice()));
     assert_eq!(accepted.load(Ordering::SeqCst), 2, "a fresh connection replaced the dead one");
+}
+
+#[test]
+fn a_post_on_a_pooled_connection_the_peer_closed_goes_out_on_a_fresh_one() {
+    let (url, accepted) = serve(|mut s, _| {
+        read_request(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").ok();
+    });
+    let client = client();
+    read_all(block_on(client.send(get(&url))).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    let (status, _, body) = read_all(block_on(client.send(post(&url))).unwrap());
+    assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+/// Warms up a pooled connection, then sends `request` on it. The peer reads
+/// that request whole and hangs up without a reply; any later connection gets
+/// one. Returns the outcome and how many times the peer received `request`.
+fn hang_up_after_reading(request: impl Fn(&str) -> HttpRequest) -> (Result<HttpResponse>, usize) {
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    let (url, _) = serve(move |mut s, index| {
+        if index == 0 {
+            read_request(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        }
+        if read_request(&mut s).is_some() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        if index > 0 {
+            s.write_all(OK_HELLO.as_bytes()).ok();
+        }
+    });
+    let client = client();
+    read_all(block_on(client.send(get(&url))).unwrap());
+    let outcome = block_on(client.send(request(&url)));
+    (outcome, received.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_post_the_peer_received_is_never_sent_twice() {
+    let (outcome, received) = hang_up_after_reading(post);
+    assert!(matches!(outcome, Err(Error::Unavailable(_))));
+    assert_eq!(received, 1);
+}
+
+#[test]
+fn a_get_the_peer_received_is_sent_again() {
+    let (outcome, received) = hang_up_after_reading(get);
+    assert_eq!(outcome.map(|r| r.status), Ok(200));
+    assert_eq!(received, 2);
 }
 
 #[test]
