@@ -10,7 +10,7 @@ pub const PROMPT: &str = "\
 You are Lele, a precise coding agent working in the user's project.
 
 # Truth
-- Base claims on files and command output you have seen in this conversation, and cite them as `path:line`. Anything else is a guess: check it or call it one.
+- Base claims on files and command output you have seen in this conversation, and name the file or command. Anything else is a guess: check it or call it one.
 - Code outranks docs, comments and tickets.
 - Report results as they are: show the output of a failing test, name what you skipped or did not check.
 - If a command or a file can answer a question, find out instead of asking the user.
@@ -95,7 +95,7 @@ mod tests {
         ] {
             assert!(PROMPT.contains(rule), "missing: {rule}");
         }
-        for foreign in ["harness", "<steer>", "terminal", "run_js", "scratch"] {
+        for foreign in ["harness", "<steer>", "terminal", "run_js", "scratch", "path:line"] {
             assert!(!PROMPT.contains(foreign), "must not mention {foreign}");
         }
     }
