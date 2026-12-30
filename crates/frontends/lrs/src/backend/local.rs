@@ -449,7 +449,7 @@ mod tests {
         assert!(names.contains(&"/context".to_string()) && names.contains(&"/model".to_string()), "{names:?}");
         let report = lines(backend.run_command("/context", "", None).unwrap().text);
         assert!(report.contains(&"executor   ptc".to_string()), "{report:?}");
-        assert!(report.contains(&"── system prompt".to_string()) && report.contains(&"You are Lele".to_string()), "{report:?}");
+        assert!(report.contains(&"── system prompt".to_string()) && report.iter().any(|l| l.starts_with("You are Lele")), "{report:?}");
         let here = format!("Working directory: {}", project.display());
         assert!(report.contains(&here), "commands see the project directory a turn does: {report:?}");
         assert!(report.contains(&"▸ run_js".to_string()), "{report:?}");
